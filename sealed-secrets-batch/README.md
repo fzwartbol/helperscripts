@@ -51,12 +51,12 @@ ENVIRONMENTS=(
 )
 ```
 
-For the default `app-one-harbor-pull` Secret, this creates:
+With the bundled Harbor entry and its optional filename pattern, this creates:
 
 | File | Secret name | Manifest namespace | Scope / cluster |
 | --- | --- | --- | --- |
-| `secrets/app-one-harbor-pull_ota.yaml` | `app-one-harbor-pull` | Current OTA project | Cluster-wide / OTA |
-| `secrets/app-one-harbor-pull_prd.yaml` | `app-one-harbor-pull` | `my-team-prd` | Strict (name + namespace) / PRD |
+| `secrets/Sealer-secret-harbor-pull_ota.yaml` | `app-one-harbor-pull` | Current OTA project | Cluster-wide / OTA |
+| `secrets/Sealer-secret-harbor-pull_prd.yaml` | `app-one-harbor-pull` | `my-team-prd` | Strict (name + namespace) / PRD |
 
 Both files contain the same supplied key/value, encrypted separately using each cluster's controller. Before encryption, the script sets cluster-wide scope for `ota` and strict scope for `prd` (and other destinations). Strict scope has neither wide-scope annotation and binds the ciphertext to both `metadata.name` and `metadata.namespace`. Existing files must be resealed to change scope; removing an annotation from already encrypted output is not enough. Both files go into one commit per app repository. If either target cannot seal or fails validation, that app is not committed or pushed. Branches already pushed for earlier apps remain available for review. Configure deployments to select only the file for their environment.
 
@@ -93,6 +93,19 @@ SECRETS=(
 - `copy`: read the live Secret from the configured OTA namespace and reseal it for PRD/other environments. OTA is the source only. A missing Secret prints a skip message and continues with the next entry/app. Existing output files are left untouched. If every entry is skipped, no commit, branch or PR link is created. Permission, connection, missing-key and validation errors still stop the run.
 
 Each application gets every listed Secret. Add more entries to `SECRETS` for more secret types. The generic `sealed-secret.template` uses `{{SECRET_KEY}}` for the configured key name and `{{SECRET_VALUE_BASE64}}` for its value. In `copy` mode the configured key is also the key read from the source Secret. Values are base64 encoded safely, rather than interpolated as YAML strings. For multiple keys, use a custom text template with those keys and value placeholders, and space-separated mappings such as `username=USERNAME token=TOKEN` (filling `{{USERNAME_BASE64}}` and `{{TOKEN_BASE64}}`).
+
+The optional fifth `SECRETS` field controls the output filename independently of the Secret name:
+
+```bash
+# mode | metadata.name | input template | key mapping | optional output filename
+SECRETS=(
+  'override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH|Sealer-secret-harbor-pull_{target}.yaml'
+)
+```
+
+For application `application`, this writes `Sealer-secret-harbor-pull_ota.yaml` and `Sealer-secret-harbor-pull_prd.yaml`; both contain `metadata.name: application-harbor-pull`. The input `.template` file is selected separately. The filename pattern replaces only the filename portion of the environment output path, preserving its directory.
+
+Omit the fifth field to use the complete `ENVIRONMENTS` output pattern as before. Or set it to `{secret}_{target}.yaml` to use the Secret name as the filename base. It supports the same placeholders as the environment path, requires `.yaml` or `.yml`, and cannot contain directories. Different secrets cannot generate the same output path in one repository. Existing configs still work. Changing a filename does not delete the previous file; remove the old file in your PR if you are renaming it.
 
 Names and paths support `{application}`, `{namespace}`, `{secret}` and `{target}` where applicable. Templates support `{{SECRET_NAME}}`, `{{NAMESPACE}}`, `{{APPLICATION}}`, `{{SCOPE}}`, `{{SECRET_KEY}}` for a single-key template, and mapped base64 values. The config is trusted Bash code: only source configs you control.
 

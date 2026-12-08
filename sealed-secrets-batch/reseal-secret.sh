@@ -211,7 +211,7 @@ check_output() {
   [[ ! -e $current || -f $current ]] || die "Output is not a regular file: $relative"
 }
 main() {
-  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root staged requested_branch repo_id environment_definition environment_output identity cluster web_url source_secret raw_secret pr_branch
+  local config=$1 dry=${2:-} application entry repo definition mode name template bindings filename extra relative branch root staged requested_branch repo_id environment_definition environment_output identity cluster web_url source_secret raw_secret pr_branch
   local ota_context='' ota_namespace='' has_destination=false
   local seen_names='|' seen_paths='|' seen_apps='|'
   local -a paths=() repo_ids=() clone_options=() resolved_environments=()
@@ -240,7 +240,7 @@ main() {
   # Prompt once in the main shell, before any render pipeline can consume stdin.
   if [[ $dry != --dry-run && -z ${HARBOR_AUTH:-} ]]; then
     for definition in "${SECRETS[@]}"; do
-      IFS='|' read -r mode name template bindings extra <<< "$definition"
+      IFS='|' read -r mode name template bindings filename extra <<< "$definition"
       if [[ $mode == override && " $bindings " == *' .dockerconfigjson=HARBOR_AUTH '* ]]; then
         prompt_harbor_token
         break
@@ -374,13 +374,18 @@ main() {
       valid_namespace "$NAMESPACE" || die "Invalid namespace for $TARGET."
       if [[ $dry != --dry-run ]]; then target_oc whoami >/dev/null; fi
       for definition in "${SECRETS[@]}"; do
-        IFS='|' read -r mode name template bindings extra <<< "$definition"
-        [[ -z $extra && -n $template && -n $bindings ]] || die 'Use mode|name|template|key=VARIABLE mappings.'
+        IFS='|' read -r mode name template bindings filename extra <<< "$definition"
+        [[ -z $extra && -n $template && -n $bindings ]] || die 'Use mode|name|template|key=VARIABLE mappings|optional-filename.'
         # OTA is read-only for copy entries. Override entries still generate all environments.
         if [[ $mode == copy && $TARGET == ota ]]; then continue; fi
         name=$(expand "$name" "$application")
         template=$(expand "$template" "$application" "$name")
         relative=$(expand "$environment_output" "$application" "$name")
+        if [[ -n $filename ]]; then
+          filename=$(expand "$filename" "$application" "$name")
+          [[ $filename != */* ]] || die 'The optional filename must not contain directories.'
+          if [[ $relative == */* ]]; then relative="${relative%/*}/$filename"; else relative=$filename; fi
+        fi
         valid_name "$name" || die "Invalid Secret name: $name"
         check_output "$relative"
         case "$mode" in copy|override) ;; *) die "Use copy or override: $mode" ;; esac
