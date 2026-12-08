@@ -10,7 +10,7 @@ Requires Bash 3.2+, `oc`, `curl` (7.55+), Git and standard shell utilities. No l
 
 1. Make sure Git can authenticate to your repositories using SSH or your HTTPS credential helper, and that your Git author name/email are configured.
 2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `HARBOR_REGISTRY`, a private `HARBOR_TEST_IMAGE`, and the cluster URLs/namespaces/output paths in `ENVIRONMENTS`. Relative paths are resolved from the config's directory.
-3. Run the script; in override mode it prompts once for any missing Harbor robot username and token/password (hidden input). You can also supply them in your private config or environment. Your existing Git authentication is enough; no Bitbucket API token is needed. It runs `oc login --web` for OTA and PRD, using the cluster URLs in the config:
+3. Set `HARBOR_USERNAME` in your config for Harbor overrides, then run the script. Only Harbor override entries prompt for a missing token/password (hidden input). Other secrets and copy mode do not prompt for Harbor credentials. Your existing Git authentication is enough; no Bitbucket API token is needed. It runs `oc login --web` for OTA and PRD, using the cluster URLs in the config:
 
 ```bash
 bash reseal-secret.sh local.conf --dry-run
@@ -120,16 +120,16 @@ For configurations without an OTA environment, advanced usage can still supply `
 
 ## Harbor robot pull secret
 
-The Harbor entry is enabled by default. Set the registry hostname and a private test image for each application. In `override` mode, missing credentials are prompted once before login/rendering begins; token input is hidden. `copy` mode uses the source Secret and never asks for new Harbor credentials. Supplying a complete `HARBOR_AUTH` also skips the prompts. Dry runs never prompt.
+The Harbor entry is enabled by default. Set the registry hostname and a private test image for each application. Configure `HARBOR_USERNAME` in your local config. Only `override` entries with `.dockerconfigjson=HARBOR_AUTH` prompt once for a missing token/password before login/rendering begins; token input is hidden. The username is never prompted. Generic secret entries do not request Harbor credentials. `copy` mode uses the source Secret and never asks for new Harbor credentials. Supplying a complete `HARBOR_AUTH` also skips the prompts. Dry runs never prompt.
 
-Alternatively, set these in your private local config (single quotes preserve `$` in robot names):
+Set the robot username in your config (single quotes preserve `$` in robot names). You may optionally supply the token in a private config to skip its prompt:
 
 ```bash
 HARBOR_USERNAME='robot$project+pull'
-HARBOR_TOKEN='your-robot-token'
+# HARBOR_TOKEN='your-robot-token'
 ```
 
-Environment variables also work. Do not commit real credentials. Without interactive input, supply the values in config/environment; otherwise the script exits with a credential-specific error.
+A supplied `HARBOR_TOKEN` environment variable also skips its prompt. Do not commit real passwords/tokens. A missing username produces a config error rather than a prompt. Without interactive input, supply the token in private config/environment; otherwise the script exits with a token-specific error.
 
 The token acts as the robot's password in registry authentication; the robot username is still required. `harbor-auth.template` defines the Docker auth JSON, and `harbor-pull-secret.template` defines the Secret. You can instead supply a complete Docker auth JSON string in `HARBOR_AUTH`.
 
@@ -168,7 +168,7 @@ API reference: [Bakito v3.3.2](https://github.com/bakito/sealed-secrets-web/tree
 bash tests/run-tests.sh
 ```
 
-Offline tests use mock `oc`/`curl` commands and real temporary Git repositories. They cover bearer authentication, per-cluster web routes, rejected HTTP/SSO responses, validation and output checks, OTA cluster-wide annotations and annotation-free PRD strict sealing, optional OTA manifest namespaces, automatic environment login, one login per cluster across multiple apps, underscore output names, shared input values, per-environment namespaces and cluster selection, validation failures across environments, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, sequential review branches, Git-provided PR links without duplicates, Enter/quit/EOF review pauses and push failure recovery, missing-secret skips, replacement and copy modes, namespace selection, robot authentication checks, one-time credential prompts, config/environment inputs, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/web API/Harbor/Bitbucket integration and execution on macOS/Windows have not been verified here.
+Offline tests use mock `oc`/`curl` commands and real temporary Git repositories. They cover bearer authentication, per-cluster web routes, rejected HTTP/SSO responses, validation and output checks, OTA cluster-wide annotations and annotation-free PRD strict sealing, optional OTA manifest namespaces, automatic environment login, one login per cluster across multiple apps, underscore output names, shared input values, per-environment namespaces and cluster selection, validation failures across environments, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, sequential review branches, Git-provided PR links without duplicates, Enter/quit/EOF review pauses and push failure recovery, missing-secret skips, replacement and copy modes, namespace selection, robot authentication checks, Harbor-only password prompts, configured usernames, generic/copy prompt skips, config/environment inputs, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/web API/Harbor/Bitbucket integration and execution on macOS/Windows have not been verified here.
 
 Keep real secret values out of Git and do not run the script with shell tracing enabled. Encryption is randomized, so resealing unchanged values can still produce a new commit.
 

@@ -61,12 +61,12 @@ if git -C "$TEST_DIR/checkout" grep -E 'test-only-|oldscope|robot\$' HEAD -- ove
 [[ ! -e $TEST_DIR/checkout/overlays/test-ns/secrets/app-b-secret.yaml ]] || fail 'App B leaked into app A repo'
 [[ ! -e $TEST_DIR/checkout-b/overlays/test-ns/secrets/app-a-secret.yaml ]] || fail 'App A leaked into app B repo'
 printf 'PASS: copy/override modes, robot authentication, manifest check, and one pushed commit per repository.\n'
-# Missing Harbor credentials are prompted once per run, outside the render pipeline.
+# Harbor username comes from config; only the token is prompted once per run.
 robot_test_username=$HARBOR_USERNAME; robot_test_token=$HARBOR_TOKEN
-printf '%s\n%s\n' "$robot_test_username" "$robot_test_token" > "$TEST_DIR/credentials-input"
+printf '%s\n' "$robot_test_token" > "$TEST_DIR/credentials-input"
 unset HARBOR_USERNAME HARBOR_TOKEN
 run < "$TEST_DIR/credentials-input" || fail 'Harbor credentials were not prompted'
-[[ $(grep -o 'Harbor robot username:' "$TEST_DIR/run.log" | wc -l) == 1 ]] || fail 'Username prompted more than once'
+if grep 'Harbor robot username:' "$TEST_DIR/run.log"; then fail 'Username was prompted'; fi
 [[ $(grep -o 'Harbor robot token/password (hidden):' "$TEST_DIR/run.log" | wc -l) == 1 ]] || fail 'Token prompted more than once'
 if grep -F "$robot_test_token" "$TEST_DIR/run.log"; then fail 'Prompt exposed token'; fi
 # Local config values work without exported environment variables or prompts.
@@ -77,17 +77,29 @@ cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
 # Missing input fails clearly before generating empty input or contacting the web API.
 before=$(wc -l < "$MOCK_LOG")
 expect_failure < /dev/null
-grep 'Cannot read Harbor username' "$TEST_DIR/run.log" >/dev/null || fail 'Missing input not explained'
+grep 'Cannot read Harbor token' "$TEST_DIR/run.log" >/dev/null || fail 'Missing input not explained'
 if grep 'Cannot read Secret field' "$TEST_DIR/run.log"; then fail 'Credential failure cascaded into Secret parsing'; fi
 [[ $(wc -l < "$MOCK_LOG") == "$before" ]] || fail 'Credential failure contacted a cluster'
 # Dry runs do not prompt even with no supplied credentials.
 bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run < /dev/null > "$TEST_DIR/run.log" 2>&1 || fail 'Dry run prompted for credentials'
 export HARBOR_USERNAME=$robot_test_username HARBOR_TOKEN=$robot_test_token
-if HARBOR_USERNAME='invalid:robot' run; then fail 'Invalid robot username accepted'; fi
-grep 'Robot username cannot contain a colon' "$TEST_DIR/run.log" >/dev/null || fail 'Harbor render failure missing'
+printf "\nHARBOR_USERNAME='invalid:robot'\n" >> "$TEST_DIR/config.conf"
+if run; then fail 'Invalid robot username accepted'; fi
+grep 'cannot contain a colon' "$TEST_DIR/run.log" >/dev/null || fail 'Harbor render failure missing'
 if grep 'Cannot read Secret field' "$TEST_DIR/run.log"; then fail 'Harbor render failure cascaded into Secret parsing'; fi
-run || fail 'Restored environment credentials' 
-printf 'PASS: Harbor prompts once, local config/environment credentials, hidden token and no cascading field errors.\n'
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+# A missing configured username fails clearly, without asking for it or the token.
+printf "\nHARBOR_USERNAME=''\n" >> "$TEST_DIR/config.conf"
+expect_failure < /dev/null
+grep 'Set HARBOR_USERNAME in your config' "$TEST_DIR/run.log" >/dev/null || fail 'Missing configured username not diagnosed'
+if grep 'Harbor robot token/password (hidden):' "$TEST_DIR/run.log"; then fail 'Prompted before checking username'; fi
+# Generic override secrets do not need any Harbor credentials.
+printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+SECRET_VALUE='test-only-generic' HARBOR_TOKEN='' run < /dev/null || fail 'Generic secret requested Harbor credentials'
+if grep 'Harbor robot token/password (hidden):' "$TEST_DIR/run.log"; then fail 'Generic secret prompted'; fi
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+run || fail 'Restored environment credentials'  
+printf 'PASS: Harbor-only token prompt, configured username, generic/copy skips and no cascading field errors.\n'
 # Resolve and print the executable; explicit paths must bypass a broken PATH copy.
 grep -F "Using oc: $TEST_DIR/bin/oc" "$TEST_DIR/run.log" >/dev/null || fail 'Resolved oc path not printed'
 mkdir "$TEST_DIR/oc tools"
