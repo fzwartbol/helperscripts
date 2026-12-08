@@ -61,6 +61,33 @@ if git -C "$TEST_DIR/checkout" grep -E 'test-only-|oldscope|robot\$' HEAD -- ove
 [[ ! -e $TEST_DIR/checkout/overlays/test-ns/secrets/app-b-secret.yaml ]] || fail 'App B leaked into app A repo'
 [[ ! -e $TEST_DIR/checkout-b/overlays/test-ns/secrets/app-a-secret.yaml ]] || fail 'App A leaked into app B repo'
 printf 'PASS: copy/override modes, robot authentication, manifest check, and one pushed commit per repository.\n'
+# Missing Harbor credentials are prompted once per run, outside the render pipeline.
+robot_test_username=$HARBOR_USERNAME; robot_test_token=$HARBOR_TOKEN
+printf '%s\n%s\n' "$robot_test_username" "$robot_test_token" > "$TEST_DIR/credentials-input"
+unset HARBOR_USERNAME HARBOR_TOKEN
+run < "$TEST_DIR/credentials-input" || fail 'Harbor credentials were not prompted'
+[[ $(grep -o 'Harbor robot username:' "$TEST_DIR/run.log" | wc -l) == 1 ]] || fail 'Username prompted more than once'
+[[ $(grep -o 'Harbor robot token/password (hidden):' "$TEST_DIR/run.log" | wc -l) == 1 ]] || fail 'Token prompted more than once'
+if grep -F "$robot_test_token" "$TEST_DIR/run.log"; then fail 'Prompt exposed token'; fi
+# Local config values work without exported environment variables or prompts.
+printf '\nHARBOR_USERNAME=%q\nHARBOR_TOKEN=%q\n' "$robot_test_username" "$robot_test_token" >> "$TEST_DIR/config.conf"
+run < /dev/null || fail 'Local config Harbor credentials ignored'
+if grep 'Harbor robot username:\|Harbor robot token/password' "$TEST_DIR/run.log"; then fail 'Configured credentials prompted'; fi
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+# Missing input fails clearly before generating empty input or contacting the web API.
+before=$(wc -l < "$MOCK_LOG")
+expect_failure < /dev/null
+grep 'Cannot read Harbor username' "$TEST_DIR/run.log" >/dev/null || fail 'Missing input not explained'
+if grep 'Cannot read Secret field' "$TEST_DIR/run.log"; then fail 'Credential failure cascaded into Secret parsing'; fi
+[[ $(wc -l < "$MOCK_LOG") == "$before" ]] || fail 'Credential failure contacted a cluster'
+# Dry runs do not prompt even with no supplied credentials.
+bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run < /dev/null > "$TEST_DIR/run.log" 2>&1 || fail 'Dry run prompted for credentials'
+export HARBOR_USERNAME=$robot_test_username HARBOR_TOKEN=$robot_test_token
+if HARBOR_USERNAME='invalid:robot' run; then fail 'Invalid robot username accepted'; fi
+grep 'Robot username cannot contain a colon' "$TEST_DIR/run.log" >/dev/null || fail 'Harbor render failure missing'
+if grep 'Cannot read Secret field' "$TEST_DIR/run.log"; then fail 'Harbor render failure cascaded into Secret parsing'; fi
+run || fail 'Restored environment credentials' 
+printf 'PASS: Harbor prompts once, local config/environment credentials, hidden token and no cascading field errors.\n'
 # Resolve and print the executable; explicit paths must bypass a broken PATH copy.
 grep -F "Using oc: $TEST_DIR/bin/oc" "$TEST_DIR/run.log" >/dev/null || fail 'Resolved oc path not printed'
 mkdir "$TEST_DIR/oc tools"
@@ -446,12 +473,14 @@ expect_failure
 [[ $(git -C "$TEST_DIR/checkout" rev-parse HEAD) != "$remote_before" ]] || fail 'Local commit missing'
 expect_failure
 printf 'PASS: push rejection preserves local commit and refuses accidental rerun.\n'
-# Company Bitbucket browser links: real Git clones/pushes; no Bitbucket HTTP calls.
+# Git server PR links: real Git hooks/clones/pushes; no Bitbucket HTTP calls.
 export MOCK_PR_REPOS="$TEST_DIR/pr-repos"
 unset BITBUCKET_TOKEN
 mkdir "$MOCK_PR_REPOS"
 for app in a b; do
   git clone -q --bare "$TEST_DIR/remote-b.git" "$MOCK_PR_REPOS/app-$app.git"
+  printf '#!/usr/bin/env bash\nwhile read -r old new ref; do\n  case "$ref" in refs/heads/sealed-secrets/*) printf "Create pull request: https://review.example.test/%s?branch=%%s\\n" "$ref" ;; esac\ndone\n' "app-$app" > "$MOCK_PR_REPOS/app-$app.git/hooks/post-receive"
+  chmod +x "$MOCK_PR_REPOS/app-$app.git/hooks/post-receive"
 done
 git --git-dir="$MOCK_PR_REPOS/app-b.git" branch deploy main
 pr_base=$(git --git-dir="$MOCK_PR_REPOS/app-a.git" rev-parse main)
@@ -463,13 +492,13 @@ cp "$TEST_DIR/config.conf" "$TEST_DIR/pr.conf"
 run || fail 'Sequential Bitbucket branch batch'
 pr_branch=$(git --git-dir="$MOCK_PR_REPOS/app-a.git" for-each-ref --format='%(refname)' refs/heads/sealed-secrets/)
 [[ -n $pr_branch && $pr_branch != *$'\n'* ]] || fail 'Expected one published branch'
-encoded_branch=${pr_branch//\//%2F}
-grep -Fx "Create pull request [app-a]: https://bitbucket.example.test/projects/TEAM/repos/app-a/pull-requests?create&sourceBranch=$encoded_branch&targetBranch=refs%2Fheads%2Fmain" "$TEST_DIR/run.log" >/dev/null || fail 'SSH-derived PR URL wrong'
-grep -Fx "Create pull request [app-b]: https://bitbucket.example.test/bitbucket/projects/TEAM/repos/app-b/pull-requests?create&sourceBranch=$encoded_branch&targetBranch=refs%2Fheads%2Fdeploy" "$TEST_DIR/run.log" >/dev/null || fail 'HTTPS-derived PR URL wrong'
+grep 'remote:.*Create pull request: https://review.example.test/app-a' "$TEST_DIR/run.log" >/dev/null || fail 'First remote PR link missing'
+grep 'remote:.*Create pull request: https://review.example.test/app-b' "$TEST_DIR/run.log" >/dev/null || fail 'Second remote PR link missing'
+if grep '^Create pull request' "$TEST_DIR/run.log"; then fail 'Script generated a duplicate link'; fi
 for app in a b; do
   git --git-dir="$MOCK_PR_REPOS/app-$app.git" cat-file -e "$pr_branch:pr/app-$app-new.yaml" || fail 'Link source branch not pushed'
 done
-pr_line=$(grep -n 'Create pull request \[app-a\]' "$TEST_DIR/run.log" | cut -d: -f1)
+pr_line=$(grep -n 'remote:.*Create pull request: https://review.example.test/app-a' "$TEST_DIR/run.log" | cut -d: -f1)
 next_line=$(grep -n 'Checking out app-b' "$TEST_DIR/run.log" | cut -d: -f1)
 (( pr_line < next_line )) || fail 'Next app started before first PR link'
 [[ $(git --git-dir="$MOCK_PR_REPOS/app-a.git" rev-parse main) == "$pr_base" ]] || fail 'PR mode pushed base branch'
@@ -477,35 +506,23 @@ next_line=$(grep -n 'Checking out app-b' "$TEST_DIR/run.log" | cut -d: -f1)
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'PR batch leaked temp files'
 # All-missing first app gets no link or branch, but the next app still runs.
 MOCK_MISSING_SECRET=app-a-new run || fail 'Missing first app stopped processing'
-if grep 'Create pull request \[app-a\]' "$TEST_DIR/run.log"; then fail 'Empty app printed a PR link'; fi
-grep 'Create pull request \[app-b\]' "$TEST_DIR/run.log" >/dev/null || fail 'Second app did not get a link'
+if grep 'remote:.*Create pull request: https://review.example.test/app-a' "$TEST_DIR/run.log"; then fail 'Empty app printed a PR link'; fi
+grep 'remote:.*Create pull request: https://review.example.test/app-b' "$TEST_DIR/run.log" >/dev/null || fail 'Second app did not get a link'
 [[ $(git --git-dir="$MOCK_PR_REPOS/app-a.git" for-each-ref --format='%(refname)' refs/heads/sealed-secrets/) == "$pr_branch" ]] || fail 'Empty app pushed another branch'
 # A later source failure does not undo the first published branch/link.
 if MOCK_SOURCE_ERROR=app-b-new run; then fail 'Expected source read failure'; fi
-grep 'Create pull request \[app-a\]' "$TEST_DIR/run.log" >/dev/null || fail 'First link waited for second app'
+grep 'remote:.*Create pull request: https://review.example.test/app-a' "$TEST_DIR/run.log" >/dev/null || fail 'First link waited for second app'
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Completed push left temporary clones'
 # A failed push must not print a link or proceed to the next app.
 printf '#!/bin/sh\nexit 1\n' > "$MOCK_PR_REPOS/app-a.git/hooks/pre-receive"
 chmod +x "$MOCK_PR_REPOS/app-a.git/hooks/pre-receive"
 if run; then fail 'Expected branch push rejection'; fi
-if grep 'Checking out app-b\|^Create pull request' "$TEST_DIR/run.log"; then fail 'Continued after push failure or printed false link'; fi
+if grep 'Checking out app-b\|Create pull request' "$TEST_DIR/run.log"; then fail 'Continued after push failure or printed false link'; fi
 retained=$(sed -n 's/^Clones retained at: //p' "$TEST_DIR/run.log")
 [[ -d $retained/app-a/.git ]] || fail 'Push failure lost recovery checkout'
 [[ $(ls -A "$TEST_DIR/tmp") == "${retained##*/}" ]] || fail 'Secret temporary files leaked'
 rm -rf -- "$retained"
 rm "$MOCK_PR_REPOS/app-a.git/hooks/pre-receive"
-# SCP Git URLs and an explicit web base handle different SSH/web hostnames.
-git config --file "$GIT_CONFIG_GLOBAL" --add url."file://$MOCK_PR_REPOS/app-a.git".insteadOf 'git@ssh.example.test:TEAM/app-a.git'
-printf '\nAPPLICATIONS=("app-a|git@ssh.example.test:TEAM/app-a.git")\nBITBUCKET_URL="https://web.example.test/bitbucket"\n' >> "$TEST_DIR/config.conf"
-run || fail 'SCP URL with explicit Bitbucket web base'
-grep -F 'Create pull request [app-a]: https://web.example.test/bitbucket/projects/TEAM/repos/app-a/pull-requests?create&sourceBranch=' "$TEST_DIR/run.log" >/dev/null || fail 'Bitbucket web override not used'
-cp "$TEST_DIR/pr.conf" "$TEST_DIR/config.conf"
-# Reserved characters in destination branch names must not split query parameters.
-git --git-dir="$MOCK_PR_REPOS/app-a.git" branch 'release/a&b+#' main
-printf '\nAPPLICATIONS=("app-a|git@ssh.example.test:TEAM/app-a.git|release/a&b+#")\n' >> "$TEST_DIR/config.conf"
-run || fail 'Reserved characters in destination branch'
-grep -F '&targetBranch=refs%2Fheads%2Frelease%2Fa%26b%2B%23' "$TEST_DIR/run.log" >/dev/null || fail 'Target branch URL encoding wrong'
-cp "$TEST_DIR/pr.conf" "$TEST_DIR/config.conf"
 # Review pause: Enter continues, q or EOF stops before the next application.
 printf '\nPAUSE_AFTER_PR=true\n' >> "$TEST_DIR/config.conf"
 printf 'q\n' > "$TEST_DIR/review-input"
@@ -517,11 +534,11 @@ if grep 'Checking out app-b' "$TEST_DIR/run.log"; then fail 'EOF silently contin
 printf '\n\n' > "$TEST_DIR/review-input"
 run < "$TEST_DIR/review-input" || fail 'Enter did not continue'
 [[ $(grep -c 'Press Enter to continue' "$TEST_DIR/run.log") == 2 ]] || fail 'Missing pause after a PR link'
-grep 'Create pull request \[app-b\]' "$TEST_DIR/run.log" >/dev/null || fail 'Enter did not reach next app'
+grep 'remote:.*Create pull request: https://review.example.test/app-b' "$TEST_DIR/run.log" >/dev/null || fail 'Enter did not reach next app'
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Review pause leaked temporary files'
 # Dry run never clones or reads a Secret.
 before=$(wc -l < "$MOCK_LOG")
 bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'PR dry run'
 [[ $(wc -l < "$MOCK_LOG") == "$before" && -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'PR dry run made changes'
-printf 'PASS: sequential Bitbucket browser links without tokens, encoded branch refs, untouched base branches, missing-input skips and push recovery.\n'
+printf 'PASS: Git-provided PR links without duplicates or tokens, review pauses, untouched base branches, missing-input skips and push recovery.\n'
 printf 'All offline tests passed; no real cluster/Harbor/Bitbucket was contacted.\n'
