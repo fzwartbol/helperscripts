@@ -162,7 +162,7 @@ seal_input() {
   printf '%s\n' "$raw" | web_api kubeseal
 }
 
-# Company Bitbucket (Server/Data Center): derive API coordinates from the Git URL.
+# Company Bitbucket (Server/Data Center): derive browser links from the Git URL.
 bitbucket_repository() {
   local remote=$1 host path prefix=''
   case "$remote" in
@@ -174,58 +174,29 @@ bitbucket_repository() {
       ;;
     ssh://*) path=${remote#ssh://}; host=${path%%/*}; path=${path#*/}; host=${host##*@}; host=${host%%:*} ;;
     *@*:*) host=${remote%%:*}; host=${host##*@}; path=${remote#*:} ;;
-    *) die 'PR creation requires a company Bitbucket Git URL.' ;;
+    *) die 'PR links require a company Bitbucket Git URL.' ;;
   esac
   host=${host##*@}
-  [[ $host != bitbucket.org && $host != github.com ]] || die 'PR creation supports company Bitbucket Server/Data Center.'
+  [[ $host != bitbucket.org && $host != github.com ]] || die 'PR links support company Bitbucket Server/Data Center.'
   BB_BASE=${BITBUCKET_URL:-https://$host$prefix}; BB_BASE=${BB_BASE%/}
   [[ $BB_BASE == https://?* && $BB_BASE != *'@'* && $BB_BASE != *'?'* && $BB_BASE != *'#'* && ! $BB_BASE =~ [[:space:]] ]] || die 'Use an HTTPS BITBUCKET_URL without credentials or query parameters.'
   BB_PROJECT=${path%%/*}; BB_REPO=${path#*/}; BB_REPO=${BB_REPO%.git}
   [[ $path == */* && $BB_PROJECT =~ ^[A-Za-z0-9_~-]+$ && $BB_REPO =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die 'Cannot read Bitbucket project/repository from Git URL.'
 }
-# Extract only the top-level numeric PR id; ignore nested ids and quoted braces.
-pr_id() {
-  awk '
-    { for (i=1; i<=length($0); i++) {
-      c=substr($0,i,1)
-      if (quoted) {
-        if (escaped) { escaped=0; continue }
-        if (c=="\\") { escaped=1; continue }
-        if (c=="\"") { quoted=0; if (depth==1 && wantkey) { key=word; wantkey=0 } }
-        else word=word c
-        continue
-      }
-      if (c=="\"") { quoted=1; word=""; continue }
-      if (c=="{" || c=="[") { depth++; if (depth==1) wantkey=1 }
-      if (c=="}" || c=="]") depth--
-      if (depth==1 && c==",") wantkey=1
-      if (depth==1 && c==":" && key=="id") reading=1
-      else if (reading && c ~ /[0-9]/) id=id c
-      else if (reading && c !~ /[[:space:]]/) { if (c!="," && c!="}") bad=1; reading=0 }
-    } }
-    END { if (!bad && depth==0 && !quoted && id ~ /^[0-9]+$/) print id; else exit 1 }
-  '
+# Encode branch refs as query values without extra dependencies.
+url_encode() {
+  local LC_ALL=C value=$1 char i
+  for ((i=0; i<${#value}; i++)); do
+    char=${value:i:1}
+    case "$char" in
+      [a-zA-Z0-9.~_-]) printf '%s' "$char" ;;
+      *) printf '%%%02X' "'$char" ;;
+    esac
+  done
 }
-create_pr() {
-  local application=$1 base_branch=$2 source_branch=$3 status id
-  local headers="$WORK_DIR/pr-headers" response="$WORK_DIR/pr-response"
-  local -a options=()
-  [[ -n ${BITBUCKET_TOKEN:-} && ! $BITBUCKET_TOKEN =~ [[:cntrl:]] ]] || die 'Set BITBUCKET_TOKEN locally to create PRs.'
-  printf 'Authorization: Bearer %s\n' "$BITBUCKET_TOKEN" > "$headers"
-  if [[ -n ${BITBUCKET_CA_FILE:-} ]]; then options+=(--cacert="$BITBUCKET_CA_FILE"); fi
-  base_branch=${base_branch//\"/\\\"}
-  status=$(printf '{"title":"Update sealed secrets for %s","fromRef":{"id":"refs/heads/%s","repository":{"slug":"%s","project":{"key":"%s"}}},"toRef":{"id":"refs/heads/%s","repository":{"slug":"%s","project":{"key":"%s"}}}}' "$application" "$source_branch" "$BB_REPO" "$BB_PROJECT" "$base_branch" "$BB_REPO" "$BB_PROJECT" \
-    | curl --disable --silent --proto '=https' --connect-timeout 10 --max-time 60 \
-      "${options[@]+"${options[@]}"}" --request POST --header "@$headers" \
-      --header 'Accept: application/json' --header 'Content-Type: application/json' \
-      --data-binary @- --output "$response" --write-out '%{http_code}' \
-      "$BB_BASE/rest/api/1.0/projects/$BB_PROJECT/repos/$BB_REPO/pull-requests") \
-    || die "PR request failed for $application. Branch $source_branch is pushed; check Bitbucket before retrying."
-  rm -f -- "$headers"
-  [[ $status == 201 ]] || die "Bitbucket PR failed for $application (HTTP $status). Branch $source_branch is pushed; check Bitbucket before retrying."
-  id=$(pr_id < "$response") || die "Cannot read PR link for $application. Check Bitbucket before retrying."
-  rm -f -- "$response"
-  printf 'PR [%s]: %s/projects/%s/repos/%s/pull-requests/%s\n' "$application" "$BB_BASE" "$BB_PROJECT" "$BB_REPO" "$id"
+print_pr_link() {
+  printf 'Create pull request [%s]: %s/projects/%s/repos/%s/pull-requests?create&sourceBranch=%s&targetBranch=%s\n' \
+    "$1" "$BB_BASE" "$BB_PROJECT" "$BB_REPO" "$(url_encode "refs/heads/$3")" "$(url_encode "refs/heads/$2")"
 }
 
 WORK_DIR=''; CLONE_DIR=''; KEEP_CLONES=false
@@ -277,7 +248,7 @@ main() {
   if declare -p TARGETS >/dev/null 2>&1; then
     die 'Rename TARGETS to ENVIRONMENTS in your config.'
   fi
-  need curl git base64 tr awk
+  need curl git base64 tr
   [[ $CREATE_PR == true || $CREATE_PR == false ]] || die 'CREATE_PR must be true or false.'
   pr_branch="sealed-secrets/$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM"
   # Without ENVIRONMENTS, keep the single currently selected cluster/project workflow.
@@ -462,7 +433,6 @@ main() {
     KEEP_CLONES=true
     base_branch=$branch
     if [[ $CREATE_PR == true && $PUSH == true ]]; then
-      [[ -n ${BITBUCKET_TOKEN:-} && ! $BITBUCKET_TOKEN =~ [[:cntrl:]] ]] || die 'Set BITBUCKET_TOKEN locally to create PRs.'
       branch=$pr_branch
       git -C "$CHECKOUT" checkout -b "$branch"
     fi
@@ -470,7 +440,7 @@ main() {
     if [[ $PUSH == true ]]; then
       git -C "$CHECKOUT" -c push.followTags=false push origin "HEAD:refs/heads/$branch" \
         || die "Push failed for $application. Its local commit is retained; earlier repositories may already be pushed."
-      if [[ $CREATE_PR == true ]]; then create_pr "$application" "$base_branch" "$branch"; fi
+      if [[ $CREATE_PR == true ]]; then print_pr_link "$application" "$base_branch" "$branch"; fi
       KEEP_CLONES=false
     fi
   done

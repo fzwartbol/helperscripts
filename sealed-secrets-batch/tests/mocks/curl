@@ -12,8 +12,8 @@ while (( $# )); do
     --header)
       case "$2" in
         @*) headers=${2#@} ;;
-        'Accept: application/yaml'|'Accept: application/json') accept=true ;;
-        'Content-Type: application/yaml'|'Content-Type: application/json') content=true ;;
+        'Accept: application/yaml') accept=true ;;
+        'Content-Type: application/yaml') content=true ;;
         *) exit 1 ;;
       esac
       shift 2 ;;
@@ -28,26 +28,6 @@ done
 [[ $accept == true && $content == true && $request == true && $data == true && $code == true && $secure == true ]]
 [[ -f $headers && -n $output && -n $url ]]
 auth=$(cat "$headers")
-if [[ $url == */rest/api/1.0/projects/TEAM/repos/*/pull-requests ]]; then
-  [[ $auth == "Authorization: Bearer $BITBUCKET_TOKEN" ]]
-  input=$(cat)
-  repo=${url%/pull-requests}; repo=${repo##*/}
-  [[ $input == *'"project":{"key":"TEAM"}'* && $input == *"\"slug\":\"$repo\""* ]]
-  branch=$(printf '%s' "$input" | sed -n 's/.*"fromRef":{"id":"refs\/heads\/\([^" ]*\)".*/\1/p')
-  [[ $branch == sealed-secrets/* ]]
-  git --git-dir="$MOCK_PR_REPOS/$repo.git" cat-file -e "$branch:pr/$repo-new.yaml"
-  base=main; if [[ $repo == app-b ]]; then base=deploy; fi
-  [[ $input == *"\"toRef\":{\"id\":\"refs/heads/$base\""* ]]
-  printf 'pr-created %s\n' "$repo" >> "$MOCK_LOG"
-  case ${MOCK_PR_FAIL:-} in
-    unauthorized) printf denied > "$output"; printf 401; exit 0 ;;
-    html) printf '<html>login</html>' > "$output"; printf 201; exit 0 ;;
-    network) exit 7 ;;
-  esac
-  # Nested ids before/after the real id and escaped braces must not become the PR number.
-  printf '%s\n' '{"fromRef":{"repository":{"id":999}},"title":"test } \" quote",' '"id" : 42, "author":{"id":777}}' > "$output"
-  printf 201; exit 0
-fi
 [[ $auth == 'Authorization: Bearer mock-token-'* ]]
 context=${auth#Authorization: Bearer mock-token-}
 if [[ ${MOCK_MULTI_TARGETS:-false} == true ]]; then
