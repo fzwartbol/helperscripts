@@ -223,7 +223,7 @@ printf 'PASS: Git URLs, default/named branches, batch validation, dry run, clone
 git clone -q --bare "$TEST_DIR/remote.git" "$TEST_DIR/targets-a.git"
 git clone -q --bare "$TEST_DIR/remote-b.git" "$TEST_DIR/targets-b.git"
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nAPPLICATIONS=("app-a|file://%s/targets-a.git" "app-b|file://%s/targets-b.git")\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE")\nTARGETS=("ota|https://api.ota.example.test:6443|{application}-ota|secrets/{secret}_ota.yaml" "prd|https://api.prd.example.test:6443|{application}-prd|secrets/{secret}_prd.yaml")\n' "$TEST_DIR" "$TEST_DIR" >> "$TEST_DIR/config.conf"
+printf '\nAPPLICATIONS=("app-a|file://%s/targets-a.git" "app-b|file://%s/targets-b.git")\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE")\nTARGETS=("ota|https://api.ota.example.test:6443|secrets/{secret}_ota.yaml" "prd|https://api.prd.example.test:6443|{application}-prd|secrets/{secret}_prd.yaml")\n' "$TEST_DIR" "$TEST_DIR" >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/targets.conf"
 export SECRET_VALUE='test-only-same-value-for-both-clusters'
 export MOCK_MULTI_TARGETS=true
@@ -240,14 +240,28 @@ for app in a b; do
   for target in ota prd; do
     sealed=$(git --git-dir="$TEST_DIR/targets-$app.git" show "main:secrets/app-$app-api-key_$target.yaml")
     [[ $sealed == *"name: app-$app-api-key"* ]] || fail 'Secret name changed between targets'
-    [[ $sealed == *"namespace: app-$app-$target"* ]] || fail 'Wrong target namespace'
-    [[ $sealed == *"MOCK_${target}-context_app-$app-$target"* ]] || fail 'Wrong sealing cluster'
-    grep "^validate-context $target-context/app-$app-$target$" "$MOCK_LOG" >/dev/null || fail 'Wrong validation cluster'
+    expected_ns="app-$app-$target"; expected_scope=namespace-wide; opposite_scope=cluster-wide
+    if [[ $target == ota ]]; then expected_ns=ota-selected; expected_scope=cluster-wide; opposite_scope=namespace-wide; fi
+    [[ $sealed == *"sealedsecrets.bitnami.com/$expected_scope:"* ]] || fail 'Wrong target scope'
+    [[ $sealed != *"sealedsecrets.bitnami.com/$opposite_scope:"* ]] || fail 'Conflicting target scope'
+    [[ $sealed == *"namespace: $expected_ns"* ]] || fail 'Wrong target namespace'
+    [[ $sealed == *"MOCK_${target}-context_${expected_ns}"* ]] || fail 'Wrong sealing cluster'
+    grep "^validate-context $target-context/$expected_ns$" "$MOCK_LOG" >/dev/null || fail 'Wrong validation cluster'
   done
 done
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Multi-target temp files leaked'
 head_a=$(git --git-dir="$TEST_DIR/targets-a.git" rev-parse main)
 head_b=$(git --git-dir="$TEST_DIR/targets-b.git" rev-parse main)
+# OTA may omit its namespace, but the selected project must be usable as metadata.
+export MOCK_OTA_PROJECT=''
+expect_failure
+grep 'OTA has no selected project' "$TEST_DIR/run.log" >/dev/null || fail 'Missing OTA project not rejected'
+unset MOCK_OTA_PROJECT
+# PRD must still supply an explicit namespace.
+printf '\nTARGETS=("prd|https://api.prd.example.test:6443||secrets/{secret}_prd.yaml")\n' >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'Use target|https://cluster:port' "$TEST_DIR/run.log" >/dev/null || fail 'Missing PRD namespace not rejected'
+cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
 # A missing login or failed PRD validation must publish neither target.
 export MOCK_LOGIN_FAIL=prd-context
 expect_failure
@@ -255,7 +269,7 @@ unset MOCK_LOGIN_FAIL
 export MOCK_VALIDATE_CONTEXT_FAIL=prd-context
 expect_failure
 unset MOCK_VALIDATE_CONTEXT_FAIL
-printf '\nTARGETS=("ota|https://api.ota.example.test:6443|{application}-ota|secrets/{secret}_ota.yaml" "prd||{application}-prd|secrets/{secret}_prd.yaml")\n' >> "$TEST_DIR/config.conf"
+printf '\nTARGETS=("ota|https://api.ota.example.test:6443|secrets/{secret}_ota.yaml" "prd||{application}-prd|secrets/{secret}_prd.yaml")\n' >> "$TEST_DIR/config.conf"
 expect_failure
 grep 'Use target|https://cluster:port' "$TEST_DIR/run.log" >/dev/null || fail 'Missing cluster not rejected'
 cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
@@ -265,7 +279,7 @@ expect_failure
 grep 'Duplicate Secret name or output path' "$TEST_DIR/run.log" >/dev/null || fail 'Target path collision not rejected'
 cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
 # Different filenames must not conceal a duplicate destination Secret.
-printf '\nTARGETS=("ota|https://api.ota.example.test:6443|{application}-ota|secrets/{secret}_ota.yaml" "duplicate|https://api.ota.example.test:6443|{application}-ota|secrets/{secret}-other.yaml")\n' >> "$TEST_DIR/config.conf"
+printf '\nTARGETS=("ota|https://api.ota.example.test:6443|{application}-ota|secrets/{secret}_ota.yaml" "ota|https://api.ota.example.test:6443|{application}-ota|secrets/{secret}-other.yaml")\n' >> "$TEST_DIR/config.conf"
 expect_failure
 grep 'Duplicate Secret name or output path' "$TEST_DIR/run.log" >/dev/null || fail 'Duplicate destination not rejected'
 [[ $(git --git-dir="$TEST_DIR/targets-a.git" rev-parse main) == "$head_a" ]] || fail 'App A changed after target failure'
@@ -274,12 +288,18 @@ cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
 before=$(wc -l < "$MOCK_LOG")
 bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'Multi-target dry run'
 [[ $(wc -l < "$MOCK_LOG") == "$before" ]] || fail 'Multi-target dry run contacted clusters'
+# An explicit OTA metadata namespace still produces cluster-wide ciphertext.
+printf '\nTARGETS=("ota|https://api.ota.example.test:6443|ota|secrets/{secret}_ota.yaml" "prd|https://api.prd.example.test:6443|{application}-prd|secrets/{secret}_prd.yaml")\n' >> "$TEST_DIR/config.conf"
+MOCK_OTA_PROJECT='' run || fail 'Explicit OTA metadata namespace'
+sealed=$(git --git-dir="$TEST_DIR/targets-a.git" show main:secrets/app-a-api-key_ota.yaml)
+[[ $sealed == *'namespace: ota'* && $sealed == *'sealedsecrets.bitnami.com/cluster-wide:'* ]] || fail 'Explicit OTA namespace changed its scope'
+cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
 # Existing mode can also render one source Secret into both target clusters.
 printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
 unset SECRET_VALUE
 run || fail 'Existing source to multiple targets'
 unset MOCK_MULTI_TARGETS
-printf 'PASS: automatic OTA/PRD login once per cluster, underscore filenames, same name/value, per-target namespace/context validation, one commit per app, target failures and collision protection.\n'
+printf 'PASS: automatic OTA/PRD login once per cluster, underscore filenames, same name/value, OTA cluster-wide / PRD namespace-wide scope, per-target namespace/context validation, one commit per app, target failures and collision protection.\n'
 
 # Reject a push after adding a new Secret; retain the local commit.
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"

@@ -105,7 +105,7 @@ seal_input() {
   [[ $identity == "$expected" ]] || die 'Template must produce one matching Secret, with no cluster-wide annotation or stringData.'
   kind=$(printf '%s' "$raw" | secret_field '{.type}')
   if [[ $kind == kubernetes.io/dockerconfigjson ]]; then check_pull_secret "$raw" "$application" "$name"; fi
-  printf '%s\n' "$raw" | seal --scope=namespace-wide --allow-empty-data --format=yaml
+  printf '%s\n' "$raw" | seal --scope="$SCOPE" --allow-empty-data --format=yaml
 }
 
 WORK_DIR=''; CLONE_DIR=''; KEEP_CLONES=false
@@ -155,14 +155,23 @@ main() {
     for target_definition in "${TARGETS[@]}"; do
       IFS='|' read -r TARGET cluster NAMESPACE target_output extra <<< "$target_definition"
       valid_namespace "$TARGET" || die 'Invalid target name.'
-      [[ $cluster == https://?* && -n $NAMESPACE && -n $target_output && -z $extra ]] \
-        || die 'Use target|https://cluster:port|namespace|output-path.'
+      # OTA accepts target|cluster|output: its namespace does not bind encryption.
+      if [[ $TARGET == ota && -z $target_output && -z $extra ]]; then
+        target_output=$NAMESPACE; NAMESPACE=''
+      fi
+      [[ $cluster == https://?* && ( $TARGET == ota || -n $NAMESPACE ) && -n $target_output && -z $extra ]] \
+        || die 'Use target|https://cluster:port|namespace|output-path (OTA may omit namespace).'
       TARGET_CONTEXT=$cluster # A dry run identifies targets without logging in.
       if [[ $dry != --dry-run ]]; then
         printf 'Logging in to %s: %s\n' "$TARGET" "$cluster" >&2
         oc login "$cluster"
         TARGET_CONTEXT=$(oc config current-context)
         [[ -n $TARGET_CONTEXT ]] || die "No login context returned for $TARGET."
+      fi
+      if [[ $TARGET == ota && -z $NAMESPACE ]]; then
+        NAMESPACE=ota # Dry-run placeholder; the real run uses the OTA login's project.
+        if [[ $dry != --dry-run ]]; then NAMESPACE=$(target_oc project -q); fi
+        valid_namespace "$NAMESPACE" || die 'OTA has no selected project. Add a manifest namespace to its target entry.'
       fi
       resolved_targets+=("$TARGET|$TARGET_CONTEXT|$NAMESPACE|$target_output")
     done
@@ -223,6 +232,8 @@ main() {
     for target_definition in "${resolved_targets[@]}"; do
       IFS='|' read -r TARGET TARGET_CONTEXT NAMESPACE target_output extra <<< "$target_definition"
       valid_namespace "$TARGET" || die 'Invalid target name.'
+      SCOPE=namespace-wide
+      if [[ $TARGET == ota ]]; then SCOPE=cluster-wide; fi
       NAMESPACE=${NAMESPACE//\{application\}/$application}
       valid_namespace "$NAMESPACE" || die "Invalid namespace for $TARGET."
       if [[ $dry != --dry-run ]]; then target_oc whoami >/dev/null; fi

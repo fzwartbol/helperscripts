@@ -28,6 +28,9 @@ fi
 shift
 if [[ "$*" == 'project -q' ]]; then
   if [[ ${MOCK_NO_PROJECT:-} == target && $context == "$target_context" ]]; then exit 0; fi
+  if [[ ${MOCK_MULTI_TARGETS:-false} == true && $context == ota-context ]]; then
+    printf '%s' "${MOCK_OTA_PROJECT-ota-selected}"; exit 0
+  fi
   if [[ $context == "$target_context" ]]; then printf '%s' "${MOCK_TARGET_NAMESPACE:-test-ns}";
   else printf '%s' "$source_ns"; fi
   exit 0

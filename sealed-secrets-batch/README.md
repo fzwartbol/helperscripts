@@ -1,6 +1,6 @@
 # Sealed Secrets batch
 
-One Bash script to create or replace namespace-wide Bitnami Sealed Secrets and commit the batch to Git repositories, one application per repository. Works with a GitHub or Bitbucket remote. Secret layouts are ordinary `.template` text files.
+One Bash script to create or replace Bitnami Sealed Secrets (OTA cluster-wide, PRD namespace-wide) and commit the batch to Git repositories, one application per repository. Works with a GitHub or Bitbucket remote. Secret layouts are ordinary `.template` text files.
 
 ## Quick start
 
@@ -29,21 +29,22 @@ Existing local paths still work (`app-name|../checkout`), using the checkout's c
 ## OTA and PRD from the same value
 
 ```bash
-# target | cluster API URL | namespace | filename in the app repository
+# OTA: target | cluster API URL | filename
+# PRD: target | cluster API URL | namespace | filename
 TARGETS=(
-  'ota|https://api.ota.example.com:6443|my-team-ota|secrets/{secret}_ota.yaml'
+  'ota|https://api.ota.example.com:6443|secrets/{secret}_ota.yaml'
   'prd|https://api.prd.example.com:6443|my-team-prd|secrets/{secret}_prd.yaml'
 )
 ```
 
 For `app-one-secret`, this creates:
 
-| File | Secret name | Namespace | Sealing cluster |
+| File | Secret name | Manifest namespace | Scope / cluster |
 | --- | --- | --- | --- |
-| `secrets/app-one-secret_ota.yaml` | `app-one-secret` | `my-team-ota` | OTA |
-| `secrets/app-one-secret_prd.yaml` | `app-one-secret` | `my-team-prd` | PRD |
+| `secrets/app-one-secret_ota.yaml` | `app-one-secret` | Current OTA project | Cluster-wide / OTA |
+| `secrets/app-one-secret_prd.yaml` | `app-one-secret` | `my-team-prd` | Namespace-wide / PRD |
 
-Both files contain the same supplied key/value, encrypted separately using each cluster's controller and bound to that target namespace. Both files go into one commit per app repository. If either target cannot seal or validate, no generated files are committed or pushed for any app. Configure deployments to select only the file for their environment.
+Both files contain the same supplied key/value, encrypted separately using each cluster's controller. The `ota` target uses `--scope=cluster-wide`; `prd` uses `--scope=namespace-wide`. Both files go into one commit per app repository. If either target cannot seal or validate, no generated files are committed or pushed for any app. Configure deployments to select only the file for their environment.
 
 The script calls `oc login` once per configured target and captures the resulting context internally. Complete the normal `oc` authentication prompts if needed; credentials are not stored in this config. Each seal/validation uses the captured context, so logging in to PRD does not redirect OTA output to PRD. No OTA/PRD context exports are needed. This script uses the namespace in `TARGETS`; it does not change your current `oc project`. The namespace may contain `{application}`, for example `{application}-ota`.
 
@@ -83,7 +84,7 @@ export SOURCE_NAMESPACE="$(oc project -q)"
 bash reseal-secret.sh local.conf
 ```
 
-The source Secret uses the configured name. Only mapped data keys are copied; source annotations and metadata are not inherited. Output uses `--scope=namespace-wide`, binding it to the target namespace and encryption key. Override-only batches need no source login. Do not change kubeconfig contexts while a batch runs.
+The source Secret uses the configured name. Only mapped data keys are copied; source annotations and metadata are not inherited. Source values are resealed with the destination scope: OTA cluster-wide, PRD namespace-wide. Source scope annotations are not copied. Override-only batches need no source login. Do not change kubeconfig contexts while a batch runs.
 
 ## Harbor robot pull secret
 
@@ -111,6 +112,6 @@ The controller is the Bitnami component that decrypts Sealed Secrets inside the 
 bash tests/run-tests.sh
 ```
 
-Offline tests use mock `oc`/`kubeseal` commands and real temporary Git repositories. They cover automatic target login, one login per cluster across multiple apps, underscore output names, shared input values, per-target namespaces and cluster selection, validation failures across targets, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/Harbor integration and execution on macOS/Windows have not been verified here.
+Offline tests use mock `oc`/`kubeseal` commands and real temporary Git repositories. They cover OTA cluster-wide and PRD namespace-wide annotations, optional OTA manifest namespaces, automatic target login, one login per cluster across multiple apps, underscore output names, shared input values, per-target namespaces and cluster selection, validation failures across targets, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/Harbor integration and execution on macOS/Windows have not been verified here.
 
 Keep real secret values out of Git and do not run the script with shell tracing enabled. Encryption is randomized, so resealing unchanged values can still produce a new commit.
