@@ -110,7 +110,7 @@ render_template() {
     if [[ $mode == copy ]]; then
       escaped=${key//./\\.}
       value=$(printf '%s' "$raw" | secret_field "{.data.$escaped}" --allow-missing-template-keys=false) || return
-    elif [[ $variable == HARBOR_AUTH && -z ${HARBOR_AUTH:-} ]]; then
+    elif [[ $key == .dockerconfigjson && $variable == HARBOR_AUTH && -z ${HARBOR_AUTH:-} ]]; then
       value=$(harbor_auth | b64) || return
     else
       [[ -n ${!variable:-} ]] || die "Set environment variable $variable."
@@ -121,12 +121,9 @@ render_template() {
   [[ $content != *'{{'* ]] || die "Unresolved placeholder in $template."
   printf '%s\n' "$content"
 }
-prompt_harbor_credentials() {
-  if [[ -z ${HARBOR_USERNAME:-} ]]; then
-    printf 'Harbor robot username: ' >&2
-    IFS= read -r HARBOR_USERNAME || die 'Cannot read Harbor username. Set HARBOR_USERNAME in your local config or environment.'
-  fi
-  [[ -n $HARBOR_USERNAME ]] || die 'Harbor username cannot be empty.'
+prompt_harbor_token() {
+  [[ -n ${HARBOR_USERNAME:-} ]] || die 'Set HARBOR_USERNAME in your config for the Harbor secret.'
+  [[ $HARBOR_USERNAME != *:* && $HARBOR_USERNAME != *$'\n'* && $HARBOR_USERNAME != *$'\r'* ]] || die 'Harbor robot username must be single-line and cannot contain a colon.'
   if [[ -z ${HARBOR_TOKEN:-} ]]; then
     printf 'Harbor robot token/password (hidden): ' >&2
     IFS= read -rs HARBOR_TOKEN || die 'Cannot read Harbor token. Set HARBOR_TOKEN in your local config or environment.'
@@ -244,8 +241,8 @@ main() {
   if [[ $dry != --dry-run && -z ${HARBOR_AUTH:-} ]]; then
     for definition in "${SECRETS[@]}"; do
       IFS='|' read -r mode name template bindings extra <<< "$definition"
-      if [[ $mode == override && " $bindings " == *'=HARBOR_AUTH '* ]]; then
-        prompt_harbor_credentials
+      if [[ $mode == override && " $bindings " == *' .dockerconfigjson=HARBOR_AUTH '* ]]; then
+        prompt_harbor_token
         break
       fi
     done
