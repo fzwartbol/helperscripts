@@ -54,7 +54,7 @@ namespace=$(printf '%s\n' "$input" | sed -n 's/^  namespace: "\{0,1\}\([^" ]*\)"
 [[ -n $name && -n $namespace ]]
 if [[ ${MOCK_MULTI_TARGETS:-false} == true ]]; then
   case "$context/$namespace" in
-    ota-context/ota-selected|ota-context/ota|ota-context/app-a-ota|ota-context/app-b-ota|prd-context/app-a-prd|prd-context/app-b-prd) ;;
+    ota-context/ota-selected|ota-context/ota|ota-context/app-a-ota|ota-context/app-b-ota|prd-context/new-prd-namespace|prd-context/app-a-prd|prd-context/app-b-prd) ;;
     *) exit 1 ;;
   esac
 else

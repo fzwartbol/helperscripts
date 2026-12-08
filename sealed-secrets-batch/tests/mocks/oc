@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source_context=${SOURCE_CONTEXT:-source-context}
+source_context=${MOCK_SOURCE_CONTEXT:-${SOURCE_CONTEXT:-source-context}}
 target_context=${MOCK_TARGET_CONTEXT:-target-context}
 source_ns=${MOCK_SOURCE_NAMESPACE:-source-ns}
 if [[ $1 == login ]]; then

@@ -66,7 +66,7 @@ secret_field() {
 }
 render_template() {
   local mode=$1 name=$2 application=$3 template=$4 bindings=$5
-  local content raw='' binding key variable placeholder value escaped
+  local content raw='' binding key variable placeholder value escaped source_namespace
   local -a pairs
   content=$(cat "$template")
   content=${content//\{\{SECRET_NAME\}\}/$name}
@@ -74,8 +74,11 @@ render_template() {
   content=${content//\{\{APPLICATION\}\}/$application}
   content=${content//\{\{SCOPE\}\}/$SCOPE}
   if [[ $mode == copy ]]; then
-    : "${SOURCE_CONTEXT:?Set SOURCE_CONTEXT from the source login before running copy mode.}"
-    raw=$(source_oc -n "${SOURCE_NAMESPACE:-$(source_oc project -q)}" get secret "$name" -o json)
+    : "${SOURCE_CONTEXT:?copy requires an ota target (or an explicit SOURCE_CONTEXT).}"
+    source_namespace=${SOURCE_NAMESPACE:-$(source_oc project -q)}
+    source_namespace=${source_namespace//\{application\}/$application}
+    valid_namespace "$source_namespace" || die 'Invalid source namespace.'
+    raw=$(source_oc -n "$source_namespace" get secret "$name" -o json)
   fi
   IFS=' ' read -r -a pairs <<< "$bindings"
   for binding in "${pairs[@]}"; do
@@ -167,6 +170,7 @@ check_output() {
 }
 main() {
   local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id target_definition target_output identity cluster web_url
+  local ota_context='' ota_namespace='' has_destination=false
   local seen_names='|' seen_paths='|' seen_apps='|'
   local -a paths=() repositories=() applications=() branches=() repo_ids=() clone_options=() resolved_targets=()
   cd -- "$(dirname -- "$config")"
@@ -223,7 +227,22 @@ main() {
         if [[ $dry != --dry-run ]]; then NAMESPACE=$(target_oc project -q); fi
         valid_namespace "$NAMESPACE" || die 'OTA has no selected project. Add a manifest namespace to its target entry.'
       fi
+      if [[ $TARGET == ota ]]; then
+        ota_context=$TARGET_CONTEXT; ota_namespace=$NAMESPACE
+      else
+        has_destination=true
+      fi
       resolved_targets+=("$TARGET|$TARGET_CONTEXT|$NAMESPACE|$target_output|$web_url")
+    done
+  fi
+  # In copy mode the configured OTA target is the source; other targets receive it.
+  if [[ -n $ota_context ]]; then
+    SOURCE_CONTEXT=$ota_context
+    SOURCE_NAMESPACE=$ota_namespace
+    for definition in "${SECRETS[@]}"; do
+      if [[ ${definition%%|*} == copy && $has_destination == false ]]; then
+        die 'copy needs a destination target besides ota.'
+      fi
     done
   fi
   [[ ${#APPLICATIONS[@]} -gt 0 && ${#SECRETS[@]} -gt 0 ]] || die 'The batch is empty.'
@@ -292,6 +311,8 @@ main() {
       for definition in "${SECRETS[@]}"; do
         IFS='|' read -r mode name template bindings extra <<< "$definition"
         [[ -z $extra && -n $template && -n $bindings ]] || die 'Use mode|name|template|key=VARIABLE mappings.'
+        # OTA is read-only for copy entries. Override entries still generate all targets.
+        if [[ $mode == copy && $TARGET == ota ]]; then continue; fi
         name=$(expand "$name" "$application")
         template=$(expand "$template" "$application" "$name")
         relative=$(expand "$target_output" "$application" "$name")
@@ -325,6 +346,7 @@ main() {
       cp -- "$WORK_DIR/output/$staged" "$CHECKOUT/$relative"
       repo_paths+=("$relative")
     done
+    [[ ${#repo_paths[@]} -gt 0 ]] || continue
     git --literal-pathspecs -C "$CHECKOUT" add -- "${repo_paths[@]}"
     if git -C "$CHECKOUT" diff --cached --quiet; then printf 'No changes: %s\n' "$application"; continue; fi
     KEEP_CLONES=true

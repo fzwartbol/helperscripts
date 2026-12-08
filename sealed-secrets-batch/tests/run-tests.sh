@@ -336,10 +336,59 @@ MOCK_OTA_PROJECT='' run || fail 'Explicit OTA metadata namespace'
 sealed=$(git --git-dir="$TEST_DIR/targets-a.git" show main:secrets/app-a-api-key_ota.yaml)
 [[ $sealed == *'namespace: ota'* && $sealed == *'sealedsecrets.bitnami.com/cluster-wide:'* ]] || fail 'Explicit OTA namespace changed its scope'
 cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
-# Copy mode can also render one source Secret into both target clusters.
+# Copy mode uses OTA as the source and only writes PRD.
 printf '\nSECRETS=("copy|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
 unset SECRET_VALUE
-run || fail 'Copy source to multiple targets'
+MOCK_SOURCE_NAMESPACE=ota-selected MOCK_SOURCE_CONTEXT=ota-context run || fail 'Copy source from OTA to PRD'
+# Harbor copy uses the same TARGETS entries: OTA source, new PRD namespace destination.
+git clone -q --bare "$TEST_DIR/remote.git" "$TEST_DIR/copy-a.git"
+git clone -q --bare "$TEST_DIR/remote-b.git" "$TEST_DIR/copy-b.git"
+cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
+printf '\nAPPLICATIONS=("app-a|file://%s/copy-a.git" "app-b|file://%s/copy-b.git")\nTARGETS=("ota|https://api.ota.example.test:6443|old-ota-namespace|copy-case/{secret}_ota.yaml" "prd|https://api.prd.example.test:6443|new-prd-namespace|copy-case/{secret}_prd.yaml")\nSECRETS=("copy|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' "$TEST_DIR" "$TEST_DIR" >> "$TEST_DIR/config.conf"
+cp "$TEST_DIR/config.conf" "$TEST_DIR/harbor-copy.conf"
+unset SOURCE_CONTEXT
+export MOCK_SOURCE_CONTEXT=ota-context MOCK_SOURCE_NAMESPACE=old-ota-namespace
+before_logins=$(grep -c '^login ' "$MOCK_LOG")
+run || fail 'Integrated Harbor copy to new namespace'
+[[ $(grep -c '^login ' "$MOCK_LOG") == $((before_logins + 2)) ]] || fail 'Copy required an extra login'
+for app in a b; do
+  sealed=$(git --git-dir="$TEST_DIR/copy-$app.git" show "main:copy-case/app-$app-harbor-pull_prd.yaml")
+  [[ $sealed == *"name: app-$app-harbor-pull"* && $sealed == *'namespace: new-prd-namespace'* ]] || fail 'Copy identity/namespace wrong'
+  [[ $sealed == *'sealedsecrets.bitnami.com/namespace-wide:'* && $sealed != *'sealedsecrets.bitnami.com/cluster-wide:'* ]] || fail 'Copy scope wrong'
+  [[ $(git --git-dir="$TEST_DIR/copy-$app.git" diff-tree --no-commit-id --name-only -r main | wc -l) == 1 ]] || fail 'Copy should only change PRD file'
+  if git --git-dir="$TEST_DIR/copy-$app.git" cat-file -e "main:copy-case/app-$app-harbor-pull_ota.yaml" 2>/dev/null; then fail 'Copy created an OTA file'; fi
+  grep "^read-source old-ota-namespace/app-$app-harbor-pull$" "$MOCK_LOG" >/dev/null || fail 'Wrong source namespace'
+done
+# Failures must not publish partial copied credentials.
+copy_before=$(git --git-dir="$TEST_DIR/copy-a.git" rev-parse main)
+export MOCK_MISSING_SECRET=app-b-harbor-pull
+expect_failure
+unset MOCK_MISSING_SECRET
+export MOCK_HARBOR_FAIL=inspect
+expect_failure
+unset MOCK_HARBOR_FAIL
+[[ $(git --git-dir="$TEST_DIR/copy-a.git" rev-parse main) == "$copy_before" ]] || fail 'Copy failure changed remote'
+# Copy needs a target besides its OTA source.
+printf '\nTARGETS=("ota|https://api.ota.example.test:6443|old-ota-namespace|copy-case/{secret}_ota.yaml")\n' >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'copy needs a destination target besides ota' "$TEST_DIR/run.log" >/dev/null || fail 'Source-only copy not rejected'
+cp "$TEST_DIR/harbor-copy.conf" "$TEST_DIR/config.conf"
+before=$(wc -l < "$MOCK_LOG")
+bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'Copy dry run'
+[[ $(wc -l < "$MOCK_LOG") == "$before" ]] || fail 'Copy dry run contacted clusters'
+# A mixed batch copies Harbor only to PRD and overrides a new value on both targets.
+printf '\nTARGETS=("ota|https://api.ota.example.test:6443|ota-selected|mixed/{secret}_ota.yaml" "prd|https://api.prd.example.test:6443|new-prd-namespace|mixed/{secret}_prd.yaml")\nSECRETS=("copy|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH" "override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+export SECRET_VALUE=test-only-mixed MOCK_SOURCE_NAMESPACE=ota-selected
+run || fail 'Mixed integrated copy/override batch'
+for app in a b; do
+  [[ $(git --git-dir="$TEST_DIR/copy-$app.git" diff-tree --no-commit-id --name-only -r main | wc -l) == 3 ]] || fail 'Mixed batch must write three files per app'
+  git --git-dir="$TEST_DIR/copy-$app.git" cat-file -e "main:mixed/app-$app-api-key_ota.yaml" || fail 'Missing OTA override'
+  git --git-dir="$TEST_DIR/copy-$app.git" cat-file -e "main:mixed/app-$app-api-key_prd.yaml" || fail 'Missing PRD override'
+  git --git-dir="$TEST_DIR/copy-$app.git" cat-file -e "main:mixed/app-$app-harbor-pull_prd.yaml" || fail 'Missing PRD copy'
+done
+unset SECRET_VALUE MOCK_SOURCE_CONTEXT MOCK_SOURCE_NAMESPACE
+export SOURCE_CONTEXT=source-context
+printf 'PASS: integrated OTA Harbor copy to new PRD namespace, same name, no robot re-entry, destination-only commits, mixed copy/override batch.\n'
 unset MOCK_MULTI_TARGETS
 printf 'PASS: automatic OTA/PRD login once per cluster, underscore filenames, same name/value, OTA cluster-wide / PRD namespace-wide scope, per-target namespace/context validation, one commit per app, target failures and collision protection.\n'
 

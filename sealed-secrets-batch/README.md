@@ -88,27 +88,33 @@ SECRETS=(
 ```
 
 - `override`: use supplied values only to create or replace the complete generated Secret.
-- `copy`: read the mapped keys from a live source Secret and fill the same template before sealing for each target cluster.
+- `copy`: read the live Secret from the configured OTA namespace and reseal it for PRD/other targets. OTA is the source only.
 
 Each application gets every listed Secret. Add more entries to `SECRETS` for more secret types. The generic `sealed-secret.template` uses `{{SECRET_KEY}}` for the configured key name and `{{SECRET_VALUE_BASE64}}` for its value. In `copy` mode the configured key is also the key read from the source Secret. Values are base64 encoded safely, rather than interpolated as YAML strings. For multiple keys, use a custom text template with those keys and value placeholders, and space-separated mappings such as `username=USERNAME token=TOKEN` (filling `{{USERNAME_BASE64}}` and `{{TOKEN_BASE64}}`).
 
 Names and paths support `{application}`, `{namespace}`, `{secret}` and `{target}` where applicable. Templates support `{{SECRET_NAME}}`, `{{NAMESPACE}}`, `{{APPLICATION}}`, `{{SCOPE}}`, `{{SECRET_KEY}}` for a single-key template, and mapped base64 values. The config is trusted Bash code: only source configs you control.
 
-## Copy from another cluster
+## Copy Harbor from OTA to a new PRD namespace
 
-Change the relevant mode to `copy`, then save the source login before running the script:
+Use the existing `copy` mode and target settings:
 
 ```bash
-oc login https://api.source.example.com:6443 --web
-oc project source-namespace
-export SOURCE_CONTEXT="$(oc config current-context)"
-export SOURCE_NAMESPACE="$(oc project -q)"
-
-# The script handles the configured OTA/PRD target logins.
-bash reseal-secret.sh local.conf
+TARGETS=(
+  'ota|https://api.ota.example.com:6443|old-ota-namespace|secrets/{secret}_ota.yaml'
+  'prd|https://api.prd.example.com:6443|new-prd-namespace|secrets/{secret}_prd.yaml'
+)
+SECRETS=(
+  'copy|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH'
+)
 ```
 
-The source Secret uses the configured name. Only mapped data keys are copied; source annotations and metadata are not inherited. Source values are resealed with the destination scope: OTA cluster-wide, PRD namespace-wide. Source scope annotations are not copied. Override-only batches need no source login. Do not change kubeconfig contexts while a batch runs.
+Run the config normally. Both browser logins are automatic. In `copy` mode, OTA supplies the live Kubernetes Secret; its output path is unused. PRD receives a newly sealed file bound to `new-prd-namespace`, with the same Secret name and Docker credentials. No separate source setting or new robot token is needed. The copied credentials are checked against your configured private Harbor image before committing.
+
+If the OTA namespace is omitted, its current project after login is used. Both source and destination namespaces may contain `{application}`. You need permission to read the source Secret. Copying ciphertext directly between clusters would not work, so the script reads the source values and encrypts them again. Source annotations and other metadata are not inherited.
+
+`override` continues to generate files for every configured target using the supplied values. A batch can include both modes: only its copy entries skip OTA output. Files already in the repository are not deleted.
+
+For configurations without an OTA target, advanced usage can still supply `SOURCE_CONTEXT` and optionally `SOURCE_NAMESPACE`. Do not change kubeconfig contexts while a batch runs.
 
 ## Harbor robot pull secret
 
