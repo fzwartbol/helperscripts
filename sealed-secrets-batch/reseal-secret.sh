@@ -38,6 +38,10 @@ web_api() {
     --data-binary @- --output "$response" --write-out '%{http_code}' \
     "$WEB_URL/api/$endpoint") || die "Web API connection failed for $TARGET. Check its URL and CA trust."
   rm -f -- "$headers"
+  if [[ $endpoint == validate && $status == 409 && $(cat "$response") == "validate can't be used with CertURL ("*")" ]]; then
+    rm -f -- "$response"
+    return 3 # Certificate-only web service cannot check controller decryption.
+  fi
   [[ $status == 200 ]] || die "Web API $endpoint failed for $TARGET (HTTP $status). Check token access and whether validation is enabled."
   cat "$response"
   rm -f -- "$response"
@@ -52,11 +56,18 @@ expected_identity() {
   printf '%s\t%s\t%s\t%s\t%s\t%s\t' "$api" "$kind" "$name" "$NAMESPACE" "$cluster_scope" "$namespace_scope"
 }
 validate_sealed() {
-  local file=$1 name=$2 identity expected result
+  local file=$1 name=$2 identity expected result status
   identity=$(manifest_identity < "$file")
   expected=$(expected_identity bitnami.com/v1alpha1 SealedSecret "$name")
   [[ $identity == "$expected" ]] || die 'Web API returned an unexpected name, namespace, scope, or document type.'
-  result=$(web_api validate < "$file")
+  if result=$(web_api validate < "$file"); then
+    :
+  else
+    status=$?
+    [[ $status == 3 ]] || return "$status"
+    printf 'Warning: %s uses an external certificate; controller decryption was not verified. Continuing with manifest checks only.\n' "$TARGET" >&2
+    return 0
+  fi
   [[ $result == OK ]] || die 'Web API did not confirm validation; check the URL and SSO access.'
 }
 # Inspect a local Secret using oc's JSONPath printer; nothing is applied.
@@ -150,6 +161,7 @@ cleanup() {
       printf 'Clones retained at: %s\n' "$CLONE_DIR" >&2
     else
       rm -rf -- "$CLONE_DIR"
+      printf 'Temporary repository checkouts removed: %s\n' "$CLONE_DIR" >&2
     fi
   fi
 }
@@ -274,6 +286,7 @@ main() {
         if [[ $dry != --dry-run ]]; then
           clone_options=(--single-branch)
           if [[ -n $requested_branch ]]; then clone_options+=(--branch="$requested_branch"); fi
+          printf 'Checking out %s into %s\n' "$application" "$CHECKOUT" >&2
           git clone "${clone_options[@]}" -- "$repo" "$CHECKOUT"
           branch=$(git -C "$CHECKOUT" symbolic-ref --short HEAD)
         fi

@@ -216,7 +216,10 @@ url_b_main=$(git --git-dir="$TEST_DIR/url-b.git" rev-parse main)
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
 printf '\nAPPLICATIONS=("app-a|file://%s/url-a.git" "app-b|file://%s/url-b.git|deploy")\nSECRETS=("copy|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\nOUTPUT_PATH="url/{secret}.yaml"\n' "$TEST_DIR" "$TEST_DIR" >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/url.conf"
-run || fail 'Git URL batch'
+MOCK_WEB_FAIL=validate-cert-url run || fail 'Git URL batch with certificate-only web service'
+grep 'controller decryption was not verified' "$TEST_DIR/run.log" >/dev/null || fail 'Missing certificate-only warning'
+grep 'Checking out app-a into' "$TEST_DIR/run.log" >/dev/null || fail 'Checkout location missing'
+grep 'Temporary repository checkouts removed' "$TEST_DIR/run.log" >/dev/null || fail 'Checkout cleanup not explained' 
 git --git-dir="$TEST_DIR/url-a.git" cat-file -e main:url/app-a-new.yaml || fail 'Default branch output missing'
 git --git-dir="$TEST_DIR/url-b.git" cat-file -e deploy:url/app-b-new.yaml || fail 'Named branch output missing'
 [[ $(git --git-dir="$TEST_DIR/url-b.git" rev-parse main) == "$url_b_main" ]] || fail 'Wrong branch updated'
