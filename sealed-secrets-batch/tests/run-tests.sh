@@ -37,7 +37,7 @@ git clone -q "$TEST_DIR/remote-b.git" "$TEST_DIR/checkout-b"
 cp -R "$ROOT/templates" "$TEST_DIR/templates"
 cp "$ROOT/reseal-config.conf" "$TEST_DIR/config.conf"
 # These are test-owned paths, emitted as quoted Bash assignments.
-printf '\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout-b")\nHARBOR_REGISTRY=harbor.example.test\nHARBOR_TEST_IMAGE="harbor.example.test/private/{application}:test"\n' >> "$TEST_DIR/config.conf"
+printf '\nCREATE_PR=false\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout-b")\nHARBOR_REGISTRY=harbor.example.test\nHARBOR_TEST_IMAGE="harbor.example.test/private/{application}:test"\n' >> "$TEST_DIR/config.conf"
 printf 'SEALED_SECRETS_WEB_URL=https://seal.example.test\nENVIRONMENTS=()\nOUTPUT_PATH="overlays/{namespace}/secrets/{secret}.yaml"\nSECRETS=("copy|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE" "override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/original.conf"
 # Old configuration names must fail instead of silently selecting the current cluster.
@@ -105,10 +105,23 @@ unset MOCK_HARBOR_FAIL
 export MOCK_VALIDATE_FAIL=true
 expect_failure
 unset MOCK_VALIDATE_FAIL
-export MOCK_MISSING_SECRET=app-b-secret
+export MOCK_SOURCE_ERROR=app-b-secret
 expect_failure
-unset MOCK_MISSING_SECRET
-printf 'PASS: bad credentials, denied pull, public image, source and validation failures.\n'
+unset MOCK_SOURCE_ERROR
+# Missing copy input skips only that entry; the next override and app still run.
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+printf '\nOUTPUT_PATH="skip/{secret}.yaml"\n' >> "$TEST_DIR/config.conf"
+MOCK_MISSING_SECRET=app-a-secret run || fail 'Missing Secret stopped the batch'
+grep 'Skipping app-a-secret' "$TEST_DIR/run.log" >/dev/null || fail 'Skip not reported'
+[[ ! -e $TEST_DIR/checkout/skip/app-a-secret.yaml ]] || fail 'Missing source produced output'
+[[ -f $TEST_DIR/checkout/skip/app-a-harbor-pull.yaml && -f $TEST_DIR/checkout-b/skip/app-b-secret.yaml ]] || fail 'Next entries were skipped'
+# An all-missing app makes no commit and leaves existing files untouched.
+printf '\nSECRETS=("copy|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+skip_head=$(git -C "$TEST_DIR/checkout-b" rev-parse HEAD)
+MOCK_MISSING_SECRET=all run || fail 'All-missing batch failed'
+[[ $(git -C "$TEST_DIR/checkout-b" rev-parse HEAD) == "$skip_head" && -f $TEST_DIR/checkout-b/skip/app-b-secret.yaml ]] || fail 'Missing input changed existing output'
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+printf 'PASS: missing Secrets skipped; other errors still fail.\n' 
 # Authentication/API errors, raw Secrets and login pages must never reach Git.
 api_head_a=$(git --git-dir="$TEST_DIR/remote.git" rev-parse main)
 api_head_b=$(git --git-dir="$TEST_DIR/remote-b.git" rev-parse main)
@@ -229,13 +242,13 @@ printf '\nAPPLICATIONS=("app-a|file:///nonexistent/reseal-test.git")\n' >> "$TES
 bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'URL dry run cloned repo'
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Dry-run clone directory leaked'
 cp "$TEST_DIR/url.conf" "$TEST_DIR/config.conf"
-# Generation failure in a later app must not publish the earlier app.
+# A source error stops the failed app; the earlier app has no new changes here.
 url_a_before=$(git --git-dir="$TEST_DIR/url-a.git" rev-parse main)
 url_b_before=$(git --git-dir="$TEST_DIR/url-b.git" rev-parse deploy)
-export MOCK_MISSING_SECRET=app-b-new
+export MOCK_SOURCE_ERROR=app-b-new
 expect_failure
-unset MOCK_MISSING_SECRET
-[[ $(git --git-dir="$TEST_DIR/url-a.git" rev-parse main) == "$url_a_before" ]] || fail 'Published before batch validation'
+unset MOCK_SOURCE_ERROR
+[[ $(git --git-dir="$TEST_DIR/url-a.git" rev-parse main) == "$url_a_before" ]] || fail 'Unchanged earlier app created another commit'
 # Missing branch and duplicate URL both fail before publication.
 printf '\nAPPLICATIONS=("app-a|file://%s/url-a.git|missing-branch")\n' "$TEST_DIR" >> "$TEST_DIR/config.conf"
 expect_failure
@@ -268,7 +281,7 @@ retained=$(sed -n 's/^Clones retained at: //p' "$TEST_DIR/run.log")
 git -C "$retained/app-b" cat-file -e HEAD:rejected/app-b-new.yaml || fail 'Rejected commit lost'
 rm -rf -- "$retained"
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Secret temp files leaked on push rejection'
-printf 'PASS: Git URLs, default/named branches, batch validation, dry run, clone cleanup, commit-only mode and rejected push recovery.\n'
+printf 'PASS: Git URLs, default/named branches, per-app validation, dry run, clone cleanup, commit-only mode and rejected push recovery.\n'
 
 # One supplied value creates OTA and PRD files with the same Secret name.
 git clone -q --bare "$TEST_DIR/remote.git" "$TEST_DIR/targets-a.git"
@@ -382,9 +395,9 @@ for app in a b; do
 done
 # Failures must not publish partial copied credentials.
 copy_before=$(git --git-dir="$TEST_DIR/copy-a.git" rev-parse main)
-export MOCK_MISSING_SECRET=app-b-harbor-pull
+export MOCK_SOURCE_ERROR=app-b-harbor-pull
 expect_failure
-unset MOCK_MISSING_SECRET
+unset MOCK_SOURCE_ERROR
 export MOCK_HARBOR_FAIL=inspect
 expect_failure
 unset MOCK_HARBOR_FAIL
@@ -424,4 +437,57 @@ expect_failure
 [[ $(git -C "$TEST_DIR/checkout" rev-parse HEAD) != "$remote_before" ]] || fail 'Local commit missing'
 expect_failure
 printf 'PASS: push rejection preserves local commit and refuses accidental rerun.\n'
-printf 'All offline tests passed; no real cluster/Harbor was contacted.\n'
+# Company Bitbucket PRs: real Git clones/pushes, mocked HTTP; no external service.
+export MOCK_PR_REPOS="$TEST_DIR/pr-repos" BITBUCKET_TOKEN='test-only-bitbucket-token'
+mkdir "$MOCK_PR_REPOS"
+for app in a b; do
+  git clone -q --bare "$TEST_DIR/remote-b.git" "$MOCK_PR_REPOS/app-$app.git"
+done
+git --git-dir="$MOCK_PR_REPOS/app-b.git" branch deploy main
+pr_base=$(git --git-dir="$MOCK_PR_REPOS/app-a.git" rev-parse main)
+git config --file "$GIT_CONFIG_GLOBAL" url."file://$MOCK_PR_REPOS/app-a.git".insteadOf 'ssh://git@bitbucket.example.test:7999/TEAM/app-a.git'
+git config --file "$GIT_CONFIG_GLOBAL" url."file://$MOCK_PR_REPOS/app-b.git".insteadOf 'https://bitbucket.example.test/bitbucket/scm/TEAM/app-b.git'
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+printf '\nCREATE_PR=true\nAPPLICATIONS=("app-a|ssh://git@bitbucket.example.test:7999/TEAM/app-a.git" "app-b|https://bitbucket.example.test/bitbucket/scm/TEAM/app-b.git|deploy")\nSECRETS=("copy|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\nOUTPUT_PATH="pr/{secret}.yaml"\n' >> "$TEST_DIR/config.conf"
+cp "$TEST_DIR/config.conf" "$TEST_DIR/pr.conf"
+run || fail 'Sequential Bitbucket PR batch'
+grep -F 'PR [app-a]: https://bitbucket.example.test/projects/TEAM/repos/app-a/pull-requests/42' "$TEST_DIR/run.log" >/dev/null || fail 'SSH-derived PR URL wrong'
+grep -F 'PR [app-b]: https://bitbucket.example.test/bitbucket/projects/TEAM/repos/app-b/pull-requests/42' "$TEST_DIR/run.log" >/dev/null || fail 'HTTPS-derived PR URL wrong'
+pr_line=$(grep -n 'PR \[app-a\]' "$TEST_DIR/run.log" | cut -d: -f1)
+next_line=$(grep -n 'Checking out app-b' "$TEST_DIR/run.log" | cut -d: -f1)
+(( pr_line < next_line )) || fail 'Next app started before first PR link'
+[[ $(git --git-dir="$MOCK_PR_REPOS/app-a.git" rev-parse main) == "$pr_base" ]] || fail 'PR mode pushed base branch'
+[[ $(git --git-dir="$MOCK_PR_REPOS/app-b.git" rev-parse deploy) == "$pr_base" ]] || fail 'PR mode changed named base'
+[[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'PR batch leaked temp files'
+# All-missing first app makes no PR, then the second app still gets its PR.
+count_a=$(grep -c '^pr-created app-a$' "$MOCK_LOG")
+count_b=$(grep -c '^pr-created app-b$' "$MOCK_LOG")
+MOCK_MISSING_SECRET=app-a-new run || fail 'Missing first app stopped PRs'
+[[ $(grep -c '^pr-created app-a$' "$MOCK_LOG") == "$count_a" ]] || fail 'Empty app created PR'
+[[ $(grep -c '^pr-created app-b$' "$MOCK_LOG") == $((count_b + 1)) ]] || fail 'Second app did not create PR'
+# A later source failure does not undo the first completed PR.
+if MOCK_SOURCE_ERROR=app-b-new run; then fail 'Expected source read failure'; fi
+grep 'PR \[app-a\]' "$TEST_DIR/run.log" >/dev/null || fail 'First PR waited for second app'
+[[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Completed PR batch left temporary clones'
+# PR failures retain pushed branch/clone, never continue to the next app or print false links.
+for failure in unauthorized html network; do
+  if MOCK_PR_FAIL=$failure run; then fail 'Expected PR API failure'; fi
+  if grep 'Checking out app-b\|^PR \[' "$TEST_DIR/run.log"; then fail 'Continued after PR failure or printed false link'; fi
+  retained=$(sed -n 's/^Clones retained at: //p' "$TEST_DIR/run.log")
+  [[ -d $retained/app-a/.git ]] || fail 'PR failure lost recovery checkout'
+  [[ $(ls -A "$TEST_DIR/tmp") == "${retained##*/}" ]] || fail 'PR token or Secret files leaked'
+  if grep -F "$BITBUCKET_TOKEN" "$TEST_DIR/run.log"; then fail 'Bitbucket token logged'; fi
+  rm -rf -- "$retained"
+done
+# SCP Git URLs and an explicit web base handle different SSH/web hostnames.
+git config --file "$GIT_CONFIG_GLOBAL" --add url."file://$MOCK_PR_REPOS/app-a.git".insteadOf 'git@ssh.example.test:TEAM/app-a.git'
+printf '\nAPPLICATIONS=("app-a|git@ssh.example.test:TEAM/app-a.git")\nBITBUCKET_URL="https://web.example.test/bitbucket"\n' >> "$TEST_DIR/config.conf"
+run || fail 'SCP URL with explicit Bitbucket web base'
+grep -F 'PR [app-a]: https://web.example.test/bitbucket/projects/TEAM/repos/app-a/pull-requests/42' "$TEST_DIR/run.log" >/dev/null || fail 'Bitbucket web override not used'
+cp "$TEST_DIR/pr.conf" "$TEST_DIR/config.conf"
+# Dry run never clones, requests a PR or reads a Secret.
+before=$(wc -l < "$MOCK_LOG")
+bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'PR dry run'
+[[ $(wc -l < "$MOCK_LOG") == "$before" && -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'PR dry run made changes'
+printf 'PASS: sequential Bitbucket PRs, printed links, untouched base branches, missing-input skips and recoverable PR failures.\n'
+printf 'All offline tests passed; no real cluster/Harbor/Bitbucket was contacted.\n'

@@ -78,7 +78,11 @@ case "$operation" in
     ;;
   get)
     [[ $context == "$source_context" && $namespace == "$source_ns" && $1 == secret ]]
-    [[ $2 != ${MOCK_MISSING_SECRET:-} && ${MOCK_LOGIN_FAIL:-} != source ]] || exit 1
+    [[ ${MOCK_LOGIN_FAIL:-} != source && $2 != ${MOCK_SOURCE_ERROR:-} ]] || exit 1
+    if [[ $2 == ${MOCK_MISSING_SECRET:-} || ${MOCK_MISSING_SECRET:-} == all ]]; then
+      [[ "$*" == *'--ignore-not-found'* ]] || exit 1
+      exit 0
+    fi
     printf 'read-source %s/%s\n' "$namespace" "$2" >> "$MOCK_LOG"
     printf 'kind=Secret\nname=%s\nnamespace=%s\ntype=Opaque\noldscope=true\napi-key=%s\ndocker=%s\n' "$2" "$namespace" "$MOCK_SOURCE_KEY" "$(printf '%s' "$MOCK_DOCKER_CONFIG" | base64 | tr -d '\r\n')"
     ;;

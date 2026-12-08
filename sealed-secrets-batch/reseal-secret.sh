@@ -83,22 +83,23 @@ secret_field() {
   target_oc create --dry-run=client --validate=false -f - -o "jsonpath=$1" "${@:2}" 2>/dev/null \
     || die 'Cannot read Secret field. Check the template and key mappings.'
 }
+read_source() {
+  local name=$1 application=$2 source_namespace
+  : "${SOURCE_CONTEXT:?copy requires an ota environment (or an explicit SOURCE_CONTEXT).}"
+  source_namespace=${SOURCE_NAMESPACE:-$(source_oc project -q)}
+  source_namespace=${source_namespace//\{application\}/$application}
+  valid_namespace "$source_namespace" || die 'Invalid source namespace.'
+  source_oc -n "$source_namespace" get secret "$name" --ignore-not-found -o json
+}
 render_template() {
   local mode=$1 name=$2 application=$3 template=$4 bindings=$5
-  local content raw='' binding key variable placeholder value escaped source_namespace
+  local content raw=${6:-} binding key variable placeholder value escaped
   local -a pairs
   content=$(cat "$template")
   content=${content//\{\{SECRET_NAME\}\}/$name}
   content=${content//\{\{NAMESPACE\}\}/$NAMESPACE}
   content=${content//\{\{APPLICATION\}\}/$application}
   content=${content//\{\{SCOPE\}\}/$SCOPE}
-  if [[ $mode == copy ]]; then
-    : "${SOURCE_CONTEXT:?copy requires an ota environment (or an explicit SOURCE_CONTEXT).}"
-    source_namespace=${SOURCE_NAMESPACE:-$(source_oc project -q)}
-    source_namespace=${source_namespace//\{application\}/$application}
-    valid_namespace "$source_namespace" || die 'Invalid source namespace.'
-    raw=$(source_oc -n "$source_namespace" get secret "$name" -o json)
-  fi
   IFS=' ' read -r -a pairs <<< "$bindings"
   for binding in "${pairs[@]}"; do
     key=${binding%%=*}; variable=${binding#*=}
@@ -161,6 +162,72 @@ seal_input() {
   printf '%s\n' "$raw" | web_api kubeseal
 }
 
+# Company Bitbucket (Server/Data Center): derive API coordinates from the Git URL.
+bitbucket_repository() {
+  local remote=$1 host path prefix=''
+  case "$remote" in
+    https://*)
+      path=${remote#https://}; host=${path%%/*}; path=${path#*/}
+      [[ $path == scm/* || $path == */scm/* ]] || die 'Expected a Bitbucket HTTPS clone URL containing /scm/.'
+      if [[ $path == */scm/* ]]; then prefix=/${path%/scm/*}; fi
+      path=${path##*scm/}
+      ;;
+    ssh://*) path=${remote#ssh://}; host=${path%%/*}; path=${path#*/}; host=${host##*@}; host=${host%%:*} ;;
+    *@*:*) host=${remote%%:*}; host=${host##*@}; path=${remote#*:} ;;
+    *) die 'PR creation requires a company Bitbucket Git URL.' ;;
+  esac
+  host=${host##*@}
+  [[ $host != bitbucket.org && $host != github.com ]] || die 'PR creation supports company Bitbucket Server/Data Center.'
+  BB_BASE=${BITBUCKET_URL:-https://$host$prefix}; BB_BASE=${BB_BASE%/}
+  [[ $BB_BASE == https://?* && $BB_BASE != *'@'* && $BB_BASE != *'?'* && $BB_BASE != *'#'* && ! $BB_BASE =~ [[:space:]] ]] || die 'Use an HTTPS BITBUCKET_URL without credentials or query parameters.'
+  BB_PROJECT=${path%%/*}; BB_REPO=${path#*/}; BB_REPO=${BB_REPO%.git}
+  [[ $path == */* && $BB_PROJECT =~ ^[A-Za-z0-9_~-]+$ && $BB_REPO =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die 'Cannot read Bitbucket project/repository from Git URL.'
+}
+# Extract only the top-level numeric PR id; ignore nested ids and quoted braces.
+pr_id() {
+  awk '
+    { for (i=1; i<=length($0); i++) {
+      c=substr($0,i,1)
+      if (quoted) {
+        if (escaped) { escaped=0; continue }
+        if (c=="\\") { escaped=1; continue }
+        if (c=="\"") { quoted=0; if (depth==1 && wantkey) { key=word; wantkey=0 } }
+        else word=word c
+        continue
+      }
+      if (c=="\"") { quoted=1; word=""; continue }
+      if (c=="{" || c=="[") { depth++; if (depth==1) wantkey=1 }
+      if (c=="}" || c=="]") depth--
+      if (depth==1 && c==",") wantkey=1
+      if (depth==1 && c==":" && key=="id") reading=1
+      else if (reading && c ~ /[0-9]/) id=id c
+      else if (reading && c !~ /[[:space:]]/) { if (c!="," && c!="}") bad=1; reading=0 }
+    } }
+    END { if (!bad && depth==0 && !quoted && id ~ /^[0-9]+$/) print id; else exit 1 }
+  '
+}
+create_pr() {
+  local application=$1 base_branch=$2 source_branch=$3 status id
+  local headers="$WORK_DIR/pr-headers" response="$WORK_DIR/pr-response"
+  local -a options=()
+  [[ -n ${BITBUCKET_TOKEN:-} && ! $BITBUCKET_TOKEN =~ [[:cntrl:]] ]] || die 'Set BITBUCKET_TOKEN locally to create PRs.'
+  printf 'Authorization: Bearer %s\n' "$BITBUCKET_TOKEN" > "$headers"
+  if [[ -n ${BITBUCKET_CA_FILE:-} ]]; then options+=(--cacert="$BITBUCKET_CA_FILE"); fi
+  base_branch=${base_branch//\"/\\\"}
+  status=$(printf '{"title":"Update sealed secrets for %s","fromRef":{"id":"refs/heads/%s","repository":{"slug":"%s","project":{"key":"%s"}}},"toRef":{"id":"refs/heads/%s","repository":{"slug":"%s","project":{"key":"%s"}}}}' "$application" "$source_branch" "$BB_REPO" "$BB_PROJECT" "$base_branch" "$BB_REPO" "$BB_PROJECT" \
+    | curl --disable --silent --proto '=https' --connect-timeout 10 --max-time 60 \
+      "${options[@]+"${options[@]}"}" --request POST --header "@$headers" \
+      --header 'Accept: application/json' --header 'Content-Type: application/json' \
+      --data-binary @- --output "$response" --write-out '%{http_code}' \
+      "$BB_BASE/rest/api/1.0/projects/$BB_PROJECT/repos/$BB_REPO/pull-requests") \
+    || die "PR request failed for $application. Branch $source_branch is pushed; check Bitbucket before retrying."
+  rm -f -- "$headers"
+  [[ $status == 201 ]] || die "Bitbucket PR failed for $application (HTTP $status). Branch $source_branch is pushed; check Bitbucket before retrying."
+  id=$(pr_id < "$response") || die "Cannot read PR link for $application. Check Bitbucket before retrying."
+  rm -f -- "$response"
+  printf 'PR [%s]: %s/projects/%s/repos/%s/pull-requests/%s\n' "$application" "$BB_BASE" "$BB_PROJECT" "$BB_REPO" "$id"
+}
+
 WORK_DIR=''; CLONE_DIR=''; KEEP_CLONES=false
 cleanup() {
   [[ -z $WORK_DIR ]] || rm -rf -- "$WORK_DIR"
@@ -189,12 +256,13 @@ check_output() {
   [[ ! -e $current || -f $current ]] || die "Output is not a regular file: $relative"
 }
 main() {
-  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id environment_definition environment_output identity cluster web_url
+  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root staged requested_branch repo_id environment_definition environment_output identity cluster web_url source_secret base_branch pr_branch
   local ota_context='' ota_namespace='' has_destination=false
   local seen_names='|' seen_paths='|' seen_apps='|'
-  local -a paths=() repositories=() applications=() branches=() repo_ids=() clone_options=() resolved_environments=()
+  local -a paths=() repo_ids=() clone_options=() resolved_environments=()
   cd -- "$(dirname -- "$config")"
   ENVIRONMENTS=()
+  CREATE_PR=true
   source "./$(basename -- "$config")" # Trusted Bash config.
   set +x
   set -euo pipefail
@@ -209,7 +277,9 @@ main() {
   if declare -p TARGETS >/dev/null 2>&1; then
     die 'Rename TARGETS to ENVIRONMENTS in your config.'
   fi
-  need curl git base64 tr
+  need curl git base64 tr awk
+  [[ $CREATE_PR == true || $CREATE_PR == false ]] || die 'CREATE_PR must be true or false.'
+  pr_branch="sealed-secrets/$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM"
   # Without ENVIRONMENTS, keep the single currently selected cluster/project workflow.
   if [[ -z ${ENVIRONMENTS[*]:-} ]]; then
     TARGET_CONTEXT=$("$OC_BIN" config current-context)
@@ -321,7 +391,14 @@ main() {
       [[ $root != "$repo_id" ]] || die 'Each application must use a different repository.'
     done
     repo_ids+=("$repo_id")
-    repositories+=("$CHECKOUT"); applications+=("$application"); branches+=("$branch")
+    if [[ $CREATE_PR == true && $PUSH == true ]]; then
+      if [[ $dry == --dry-run && $repo != /* && ( $repo == *://* || $repo == *@*:* ) ]]; then
+        bitbucket_repository "$repo"
+      else
+        bitbucket_repository "$(git -C "$CHECKOUT" config --get remote.origin.url)"
+      fi
+    fi
+    paths=()
     seen_paths='|'
     for environment_definition in "${resolved_environments[@]}"; do
       IFS='|' read -r TARGET TARGET_CONTEXT NAMESPACE environment_output WEB_URL extra <<< "$environment_definition"
@@ -350,21 +427,26 @@ main() {
         identity="$TARGET_CONTEXT/$NAMESPACE/$name"
         [[ $seen_names != *"|$identity|"* && $seen_paths != *"|$relative|"* ]] || die 'Duplicate Secret name or output path.'
         seen_names="$seen_names$identity|"; seen_paths="$seen_paths$relative|"
-        paths+=("$application/$relative")
         printf '[%s/%s] %s/%s -> %s\n' "$TARGET" "$mode" "$NAMESPACE" "$name" "$relative" >&2
         [[ $dry != --dry-run ]] || continue
+        source_secret=''
+        if [[ $mode == copy ]]; then
+          source_secret=$(read_source "$name" "$application")
+          if [[ -z $source_secret ]]; then
+            printf 'Skipping %s: source Secret not found for %s.\n' "$name" "$application" >&2
+            continue
+          fi
+        fi
+        paths+=("$application/$relative")
         mkdir -p -- "$WORK_DIR/output/$application/$(dirname -- "$relative")"
-        render_template "$mode" "$name" "$application" "$template" "$bindings" \
+        render_template "$mode" "$name" "$application" "$template" "$bindings" "$source_secret" \
           | seal_input "$name" "$application" > "$WORK_DIR/output/$application/$relative"
         [[ -s $WORK_DIR/output/$application/$relative ]] || die 'Web API returned empty output.'
         validate_sealed "$WORK_DIR/output/$application/$relative" "$name"
       done
     done
-  done
-  [[ $dry != --dry-run ]] || return 0
-  # Validate the whole batch first; then commit and push once per app repository.
-  for ((index=0; index<${#repositories[@]}; index++)); do
-    CHECKOUT=${repositories[$index]}; application=${applications[$index]}; branch=${branches[$index]}
+    [[ $dry != --dry-run ]] || continue
+    # Finish this repository before processing the next application.
     local -a repo_paths=()
     for staged in "${paths[@]}"; do
       [[ $staged == "$application/"* ]] || continue
@@ -374,14 +456,22 @@ main() {
       cp -- "$WORK_DIR/output/$staged" "$CHECKOUT/$relative"
       repo_paths+=("$relative")
     done
-    [[ ${#repo_paths[@]} -gt 0 ]] || continue
+    if [[ ${#repo_paths[@]} == 0 ]]; then printf 'No output: %s (all entries skipped).\n' "$application"; continue; fi
     git --literal-pathspecs -C "$CHECKOUT" add -- "${repo_paths[@]}"
     if git -C "$CHECKOUT" diff --cached --quiet; then printf 'No changes: %s\n' "$application"; continue; fi
     KEEP_CLONES=true
+    base_branch=$branch
+    if [[ $CREATE_PR == true && $PUSH == true ]]; then
+      [[ -n ${BITBUCKET_TOKEN:-} && ! $BITBUCKET_TOKEN =~ [[:cntrl:]] ]] || die 'Set BITBUCKET_TOKEN locally to create PRs.'
+      branch=$pr_branch
+      git -C "$CHECKOUT" checkout -b "$branch"
+    fi
     git -C "$CHECKOUT" commit -m "${COMMIT_MESSAGE:-Update sealed secrets}"
     if [[ $PUSH == true ]]; then
       git -C "$CHECKOUT" -c push.followTags=false push origin "HEAD:refs/heads/$branch" \
         || die "Push failed for $application. Its local commit is retained; earlier repositories may already be pushed."
+      if [[ $CREATE_PR == true ]]; then create_pr "$application" "$base_branch" "$branch"; fi
+      KEEP_CLONES=false
     fi
   done
   if [[ $PUSH == true ]]; then KEEP_CLONES=false; fi
