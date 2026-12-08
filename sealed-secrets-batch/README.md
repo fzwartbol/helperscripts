@@ -1,6 +1,6 @@
 # Sealed Secrets batch
 
-One Bash script to create or replace Bitnami Sealed Secrets (OTA cluster-wide, PRD namespace-wide) and push a review branch in each application repository, one app at a time. It prints a **Create pull request** browser link for company Bitbucket Server/Data Center; GitHub and Bitbucket Cloud remotes still support direct pushes with `CREATE_PR=false`. The default config creates Harbor robot pull secrets. Secret layouts are ordinary `.template` text files.
+One Bash script to create or replace Bitnami Sealed Secrets (OTA cluster-wide, PRD strict) and push a review branch in each application repository, one app at a time. It prints a **Create pull request** browser link for company Bitbucket Server/Data Center; GitHub and Bitbucket Cloud remotes still support direct pushes with `CREATE_PR=false`. The default config creates Harbor robot pull secrets. Secret layouts are ordinary `.template` text files.
 
 `ENVIRONMENTS` defines the clusters: in `copy` mode OTA is the source and PRD is the destination; in `override` mode both receive generated files. If you have an older config, rename `TARGETS` to `ENVIRONMENTS`.
 
@@ -21,7 +21,7 @@ bash reseal-secret.sh local.conf
 unset HARBOR_USERNAME HARBOR_TOKEN
 ```
 
-The dry run lists destinations without logging in, cloning repositories, or reading/sealing secrets. A normal run completes one application at a time: clone, generate and check that app's files, commit on a new `sealed-secrets/...` branch, push, and print a **Create pull request** link before starting the next app. Open the link using your existing company browser login, review the preselected source/destination branches, and submit the PR yourself. The script does not create or merge PRs, and does not wait for browser review. A later error stops the run, but earlier pushed branches and links remain usable.
+The dry run lists destinations without logging in, cloning repositories, or reading/sealing secrets. A normal run completes one application at a time: clone, generate and check that app's files, commit on a new `sealed-secrets/...` branch, push, and print a **Create pull request** link before starting the next app. Open the link using your existing company browser login, review the preselected source/destination branches, and submit the PR yourself. After every link, the script pauses: press Enter to continue after reviewing/creating the PR, or type `q` to stop. Closing stdin also stops the run, including in noninteractive shells. Set `PAUSE_AFTER_PR=false` for an unattended batch. The script does not create, merge or check the status of PRs. A later error stops the run, but earlier pushed branches and links remain usable.
 
 Git URLs are cloned automatically into temporary directories. The optional third `APPLICATIONS` field is the PR destination branch; otherwise the remote default branch is used. Checkout and cleanup locations are printed. Successful pushes clean up their temporary clones at the end; `PUSH=false` keeps local commits without pushing or printing PR links. Commit or push failures retain the checkout for recovery. Secret/auth temporary files are always cleaned up separately.
 
@@ -60,9 +60,9 @@ For the default `app-one-harbor-pull` Secret, this creates:
 | File | Secret name | Manifest namespace | Scope / cluster |
 | --- | --- | --- | --- |
 | `secrets/app-one-harbor-pull_ota.yaml` | `app-one-harbor-pull` | Current OTA project | Cluster-wide / OTA |
-| `secrets/app-one-harbor-pull_prd.yaml` | `app-one-harbor-pull` | `my-team-prd` | Namespace-wide / PRD |
+| `secrets/app-one-harbor-pull_prd.yaml` | `app-one-harbor-pull` | `my-team-prd` | Strict (name + namespace) / PRD |
 
-Both files contain the same supplied key/value, encrypted separately using each cluster's controller. The templates request cluster-wide scope for `ota` and namespace-wide scope for `prd` using the matching Bitnami annotation. Both files go into one commit per app repository. If either target cannot seal or fails validation, that app is not committed or pushed. Branches already pushed for earlier apps remain available for review. Configure deployments to select only the file for their environment.
+Both files contain the same supplied key/value, encrypted separately using each cluster's controller. Before encryption, the script sets cluster-wide scope for `ota` and strict scope for `prd` (and other destinations). Strict scope has neither wide-scope annotation and binds the ciphertext to both `metadata.name` and `metadata.namespace`. Existing files must be resealed to change scope; removing an annotation from already encrypted output is not enough. Both files go into one commit per app repository. If either target cannot seal or fails validation, that app is not committed or pushed. Branches already pushed for earlier apps remain available for review. Configure deployments to select only the file for their environment.
 
 The script calls `oc login --web` once per configured environment and captures the resulting context internally. Complete the SSO login in your browser when prompted; credentials are not stored in this config. Each seal/validation uses the captured context, so logging in to PRD does not redirect OTA output to PRD. No OTA/PRD context exports are needed. After each login, the script runs `oc project` for a configured namespace and captures the resulting context. If the namespace contains `{application}`, it selects the expanded project when processing each app instead. A failed project switch stops the run. Dry runs do not switch projects. OTA uses its current project only as manifest metadata; its encryption is cluster-wide. Change that manifest namespace in your deployment overlay when deploying elsewhere on OTA. You can optionally specify an OTA metadata namespace explicitly, such as `ota|https://api.ota.example.com:6443|ota|secrets/{secret}_ota.yaml`.
 
@@ -78,7 +78,7 @@ SECRETS=(
 )
 ```
 
-The script builds `HARBOR_AUTH` from your robot name and token using the external auth template. Change `override` to `copy` to copy a source pull Secret instead. The Harbor key stays `.dockerconfigjson`; `KEY_NAME` applies only to generic key/value secrets.
+The script builds `HARBOR_AUTH` from your robot name and token using the external auth template. Change `override` to `copy` to copy a source pull Secret instead. The Harbor key stays `.dockerconfigjson`; `KEY_NAME` applies only to generic key/value secrets and can stay commented out when you only use Harbor.
 
 For an optional generic Secret, use:
 
@@ -161,13 +161,7 @@ Use the web GUI base URL, without `/api/kubeseal`. Requests do not follow redire
 
 Manifest identity and scope checks are always required before committing. Bakito disables `/api/validate` when configured with an external `certURL`. Only its specific HTTP 409 `validate can't be used with CertURL (...)` response continues with a warning: controller decryption has not been verified. Other validation failures still stop the batch. Harbor pull-access checks remain required for Harbor secrets. No controller name/namespace setting is needed in this script: the web service manages that connection.
 
-Custom Secret templates must include the scope annotation used by the bundled templates:
-
-```yaml
-metadata:
-  annotations:
-    sealedsecrets.bitnami.com/{{SCOPE}}: "true"
-```
+Custom Secret templates need the Secret name, namespace, type and data; scope annotations are not required. The script sets/removes scope annotations locally with `oc annotate --local` before sealing. This also normalizes the old bundled templates that used `{{SCOPE}}`. Nothing is applied to a cluster by that command.
 
 API reference: [Bakito v3.3.2](https://github.com/bakito/sealed-secrets-web/tree/v3.3.2), including its [sealing handler](https://github.com/bakito/sealed-secrets-web/blob/v3.3.2/pkg/handler/kubeseal.go) and [validation handler](https://github.com/bakito/sealed-secrets-web/blob/v3.3.2/pkg/handler/validate.go).
 
@@ -177,7 +171,7 @@ API reference: [Bakito v3.3.2](https://github.com/bakito/sealed-secrets-web/tree
 bash tests/run-tests.sh
 ```
 
-Offline tests use mock `oc`/`curl` commands and real temporary Git repositories. They cover bearer authentication, per-cluster web routes, rejected HTTP/SSO responses, validation and output checks, OTA cluster-wide and PRD namespace-wide annotations, optional OTA manifest namespaces, automatic environment login, one login per cluster across multiple apps, underscore output names, shared input values, per-environment namespaces and cluster selection, validation failures across environments, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, sequential review branches, encoded browser links and push failure recovery, missing-secret skips, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/web API/Harbor/Bitbucket integration and execution on macOS/Windows have not been verified here.
+Offline tests use mock `oc`/`curl` commands and real temporary Git repositories. They cover bearer authentication, per-cluster web routes, rejected HTTP/SSO responses, validation and output checks, OTA cluster-wide annotations and annotation-free PRD strict sealing, optional OTA manifest namespaces, automatic environment login, one login per cluster across multiple apps, underscore output names, shared input values, per-environment namespaces and cluster selection, validation failures across environments, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, sequential review branches, encoded browser links, Enter/quit/EOF review pauses and push failure recovery, missing-secret skips, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/web API/Harbor/Bitbucket integration and execution on macOS/Windows have not been verified here.
 
 Keep real secret values out of Git and do not run the script with shell tracing enabled. Encryption is randomized, so resealing unchanged values can still produce a new commit.
 

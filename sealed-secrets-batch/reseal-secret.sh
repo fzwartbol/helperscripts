@@ -60,7 +60,7 @@ manifest_identity() {
 }
 expected_identity() {
   local api=$1 kind=$2 name=$3 cluster_scope='' namespace_scope=''
-  if [[ $SCOPE == cluster-wide ]]; then cluster_scope=true; else namespace_scope=true; fi
+  if [[ $SCOPE == cluster-wide ]]; then cluster_scope=true; fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t' "$api" "$kind" "$name" "$NAMESPACE" "$cluster_scope" "$namespace_scope"
 }
 validate_sealed() {
@@ -152,11 +152,15 @@ check_pull_secret() {
   rm -f -- "$WORK_DIR/docker.json" "$WORK_DIR/anonymous.json"
 }
 seal_input() {
-  local name=$1 application=$2 raw identity expected kind
+  local name=$1 application=$2 raw identity expected kind scope_annotation='sealedsecrets.bitnami.com/cluster-wide-'
   raw=$(cat)
+  if [[ $SCOPE == cluster-wide ]]; then scope_annotation='sealedsecrets.bitnami.com/cluster-wide=true'; fi
+  # Set scope on the local input before encryption; strict has neither wide-scope annotation.
+  raw=$(printf '%s\n' "$raw" | target_oc annotate --local --overwrite -f - "$scope_annotation" \
+    sealedsecrets.bitnami.com/namespace-wide- sealedsecrets.bitnami.com/strict- -o yaml)
   identity=$(printf '%s' "$raw" | manifest_identity)
   expected=$(expected_identity v1 Secret "$name")
-  [[ $identity == "$expected" ]] || die 'Template must produce one matching Secret with the requested scope annotation and no stringData.'
+  [[ $identity == "$expected" ]] || die 'Template must produce one matching Secret with the requested scope and no stringData.'
   kind=$(printf '%s' "$raw" | secret_field '{.type}')
   if [[ $kind == kubernetes.io/dockerconfigjson ]]; then check_pull_secret "$raw" "$application" "$name"; fi
   printf '%s\n' "$raw" | web_api kubeseal
@@ -198,6 +202,12 @@ print_pr_link() {
   printf 'Create pull request [%s]: %s/projects/%s/repos/%s/pull-requests?create&sourceBranch=%s&targetBranch=%s\n' \
     "$1" "$BB_BASE" "$BB_PROJECT" "$BB_REPO" "$(url_encode "refs/heads/$3")" "$(url_encode "refs/heads/$2")"
 }
+pause_for_review() {
+  local reply
+  printf 'Review/create this PR in your browser. Press Enter to continue, or type q to stop: ' >&2
+  IFS= read -r reply || return 1
+  [[ -z $reply ]]
+}
 
 WORK_DIR=''; CLONE_DIR=''; KEEP_CLONES=false
 cleanup() {
@@ -234,6 +244,7 @@ main() {
   cd -- "$(dirname -- "$config")"
   ENVIRONMENTS=()
   CREATE_PR=true
+  PAUSE_AFTER_PR=${PAUSE_AFTER_PR:-true}
   source "./$(basename -- "$config")" # Trusted Bash config.
   set +x
   set -euo pipefail
@@ -250,6 +261,7 @@ main() {
   fi
   need curl git base64 tr
   [[ $CREATE_PR == true || $CREATE_PR == false ]] || die 'CREATE_PR must be true or false.'
+  [[ $PAUSE_AFTER_PR == true || $PAUSE_AFTER_PR == false ]] || die 'PAUSE_AFTER_PR must be true or false.'
   pr_branch="sealed-secrets/$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM"
   # Without ENVIRONMENTS, keep the single currently selected cluster/project workflow.
   if [[ -z ${ENVIRONMENTS[*]:-} ]]; then
@@ -376,7 +388,7 @@ main() {
       valid_namespace "$TARGET" || die 'Invalid environment name.'
       WEB_URL=${WEB_URL%/}
       [[ $WEB_URL == https://?* && $WEB_URL != *'@'* && $WEB_URL != *'?'* && $WEB_URL != *'#'* && -z $extra ]] || die 'Use an HTTPS web GUI base URL without credentials or query parameters.'
-      SCOPE=namespace-wide
+      SCOPE=strict
       if [[ $TARGET == ota ]]; then SCOPE=cluster-wide; fi
       if [[ $NAMESPACE == *'{application}'* ]]; then
         NAMESPACE=${NAMESPACE//\{application\}/$application}
@@ -442,6 +454,12 @@ main() {
         || die "Push failed for $application. Its local commit is retained; earlier repositories may already be pushed."
       if [[ $CREATE_PR == true ]]; then print_pr_link "$application" "$base_branch" "$branch"; fi
       KEEP_CLONES=false
+      if [[ $CREATE_PR == true && $PAUSE_AFTER_PR == true ]]; then
+        if ! pause_for_review; then
+          printf '\nStopped after %s; the pushed branch and PR link remain available.\n' "$application"
+          return 0
+        fi
+      fi
     fi
   done
   if [[ $PUSH == true ]]; then KEEP_CLONES=false; fi

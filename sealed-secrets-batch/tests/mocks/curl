@@ -46,9 +46,13 @@ case ${MOCK_WEB_FAIL:-} in
   redirect) printf 'redirect' > "$output"; printf 302; exit 0 ;;
   html) printf '<html>SSO login</html>' > "$output"; printf 200; exit 0 ;;
 esac
-expected_scope=namespace-wide
+expected_scope=strict
 if [[ ${MOCK_MULTI_TARGETS:-false} == true && $context == ota-context ]]; then expected_scope=cluster-wide; fi
-[[ $input == *"sealedsecrets.bitnami.com/$expected_scope:"* ]]
+if [[ $expected_scope == strict ]]; then
+  [[ $input != *'sealedsecrets.bitnami.com/cluster-wide:'* && $input != *'sealedsecrets.bitnami.com/namespace-wide:'* ]]
+else
+  [[ $input == *"sealedsecrets.bitnami.com/$expected_scope:"* ]]
+fi
 name=$(printf '%s\n' "$input" | sed -n 's/^  name: "\{0,1\}\([^" ]*\)"\{0,1\}$/\1/p')
 namespace=$(printf '%s\n' "$input" | sed -n 's/^  namespace: "\{0,1\}\([^" ]*\)"\{0,1\}$/\1/p')
 [[ -n $name && -n $namespace ]]
@@ -80,7 +84,11 @@ printf 'seal-target %s/%s\n' "$namespace" "$name" >> "$MOCK_LOG"
 case ${MOCK_WEB_FAIL:-} in
   raw) printf '%s' "$input" > "$output"; printf 200; exit 0 ;;
   wrong-name) name=wrong-name ;;
-  wrong-scope) expected_scope=strict ;;
+  wrong-scope) expected_scope=namespace-wide ;;
 esac
-printf 'apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: %s\n  namespace: %s\n  annotations:\n    sealedsecrets.bitnami.com/%s: "true"\nspec:\n  encryptedData:\n    example: MOCK_%s_%s\n' "$name" "$namespace" "$expected_scope" "$context" "$namespace" > "$output"
+{
+  printf 'apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: %s\n  namespace: %s\n' "$name" "$namespace"
+  if [[ $expected_scope != strict ]]; then printf '  annotations:\n    sealedsecrets.bitnami.com/%s: "true"\n' "$expected_scope"; fi
+  printf 'spec:\n  encryptedData:\n    example: MOCK_%s_%s\n' "$context" "$namespace"
+} > "$output"
 printf 200
