@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == "--context=${MOCK_TARGET_CONTEXT:-target-context}" ]]
+[[ $2 == "--namespace=${MOCK_TARGET_NAMESPACE:-test-ns}" ]]
+if [[ -n ${CONTROLLER_NAME:-} ]]; then
+  [[ " $* " == *" --controller-name=$CONTROLLER_NAME "* ]]
+else
+  [[ " $* " != *' --controller-name='* ]]
+fi
+if [[ -n ${CONTROLLER_NAMESPACE:-} ]]; then
+  [[ " $* " == *" --controller-namespace=$CONTROLLER_NAMESPACE "* ]]
+else
+  [[ " $* " != *' --controller-namespace='* ]]
+fi
+if [[ " $* " == *' --validate '* ]]; then
+  cat >/dev/null
+  [[ ${MOCK_VALIDATE_FAIL:-false} == false ]] || exit 1
+  printf 'validate\n' >> "$MOCK_LOG"
+  exit 0
+fi
+[[ " $* " == *' --scope=namespace-wide '* ]]
+input=$(cat)
+[[ $input != *'oldscope=true'* ]]
+name=$(printf '%s\n' "$input" | sed -n -e 's/^name=//p' -e 's/^  name: "\(.*\)"$/\1/p')
+namespace=$(printf '%s\n' "$input" | sed -n -e 's/^namespace=//p' -e 's/^  namespace: "\(.*\)"$/\1/p')
+[[ -n $name && -n $namespace ]]
+[[ $namespace == "${MOCK_TARGET_NAMESPACE:-test-ns}" ]]
+printf 'seal-target %s/%s\n' "$namespace" "$name" >> "$MOCK_LOG"
+printf 'apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: %s\n  namespace: %s\n  annotations:\n    sealedsecrets.bitnami.com/namespace-wide: "true"\nspec:\n  encryptedData:\n    example: MOCK_CIPHERTEXT\n' "$name" "$namespace"

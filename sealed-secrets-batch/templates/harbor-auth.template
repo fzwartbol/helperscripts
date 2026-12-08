@@ -1,0 +1,1 @@
+{"auths":{"{{REGISTRY}}":{"auth":"{{ROBOT_AUTH_BASE64}}"}}}

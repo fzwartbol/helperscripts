@@ -1,0 +1,9 @@
+local.conf
+*.local.conf
+.env
+.env.*
+private/
+kubeconfig*
+docker.json
+auth.json
+.DS_Store

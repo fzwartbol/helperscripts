@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source_context=${SOURCE_CONTEXT:-source-context}
+target_context=${MOCK_TARGET_CONTEXT:-target-context}
+source_ns=${MOCK_SOURCE_NAMESPACE:-source-ns}
+if [[ "$*" == 'config current-context' ]]; then printf '%s\n' "$target_context"; exit 0; fi
+[[ $1 == --context=* ]]
+context=${1#*=}
+shift
+if [[ "$*" == 'project -q' ]]; then
+  if [[ ${MOCK_NO_PROJECT:-} == target && $context == "$target_context" ]]; then exit 0; fi
+  if [[ $context == "$target_context" ]]; then printf '%s' "${MOCK_TARGET_NAMESPACE:-test-ns}";
+  else printf '%s' "$source_ns"; fi
+  exit 0
+fi
+if [[ $1 == whoami ]]; then
+  [[ ${MOCK_LOGIN_FAIL:-} != target ]] || exit 1
+  printf 'test-user\n'; exit 0
+fi
+if [[ $1 == -n ]]; then namespace=$2; shift 2; else namespace=''; fi
+operation=$1; shift
+case "$operation" in
+  image)
+    [[ $context == "$target_context" && $1 == info ]]
+    [[ "$*" == *'--filter-by-os=linux/amd64'* ]]
+    registry_file=''
+    for arg in "$@"; do
+      case "$arg" in --registry-config=*) registry_file=${arg#*=} ;; esac
+    done
+    [[ -f $registry_file ]]
+    if [[ $(cat "$registry_file") == '{}' ]]; then
+      printf 'anonymous-check\n' >> "$MOCK_LOG"
+      [[ ${MOCK_HARBOR_FAIL:-} == public ]] && exit 0
+      exit 1
+    fi
+    [[ $(cat "$registry_file") == "$MOCK_DOCKER_CONFIG" ]]
+    printf 'image-info\n' >> "$MOCK_LOG"
+    [[ ${MOCK_HARBOR_FAIL:-} != login && ${MOCK_HARBOR_FAIL:-} != inspect ]] || exit 1
+    printf 'Image metadata\n'
+    ;;
+  get)
+    [[ $context == "$source_context" && $namespace == "$source_ns" && $1 == secret ]]
+    [[ $2 != ${MOCK_MISSING_SECRET:-} && ${MOCK_LOGIN_FAIL:-} != source ]] || exit 1
+    printf 'read-source %s/%s\n' "$namespace" "$2" >> "$MOCK_LOG"
+    printf 'kind=Secret\nname=%s\nnamespace=%s\ntype=Opaque\noldscope=true\napi-key=%s\ndocker=%s\n' "$2" "$namespace" "$MOCK_SOURCE_KEY" "$(printf '%s' "$MOCK_DOCKER_CONFIG" | base64 | tr -d '\r\n')"
+    ;;
+  create)
+    [[ $context == "$target_context" && "$*" == *'--dry-run=client'* ]]
+    input=$(cat)
+    if [[ "$*" == *'jsonpath={.data.api-key}'* ]]; then
+      [[ "$*" == *'--allow-missing-template-keys=false'* && ${MOCK_MISSING_KEY:-false} == false ]]
+      printf '%s\n' "$input" | sed -n 's/^api-key=//p'
+      exit 0
+    fi
+    if [[ "$*" == *'jsonpath={.data.\.dockerconfigjson}'* ]]; then
+      printf '%s\n' "$input" | sed -n -e 's/^docker=//p' -e 's/^  \.dockerconfigjson: "\(.*\)"$/\1/p'
+      exit 0
+    fi
+    if [[ "$*" == *'jsonpath={.type}'* ]]; then
+      printf '%s\n' "$input" | sed -n -e 's/^type=//p' -e 's/^type: //p'
+      exit 0
+    fi
+    name=$(printf '%s\n' "$input" | sed -n 's/^  name: "\(.*\)"$/\1/p')
+    ns=$(printf '%s\n' "$input" | sed -n 's/^  namespace: "\(.*\)"$/\1/p')
+    [[ $input != *oldscope=true* ]]
+    if [[ $name == *-api-key || $name == *-secret || $name == *-new || $name == shared ]]; then
+      expected=$MOCK_SOURCE_KEY
+      if [[ $name == *-api-key ]]; then expected=$(printf '%s' "$API_KEY" | base64 | tr -d '\r\n'); fi
+      actual=$(printf '%s\n' "$input" | sed -n 's/^  api-key: "\(.*\)"$/\1/p')
+      [[ $actual == "$expected" ]] || { printf 'Value did not round-trip\n' >&2; exit 1; }
+    fi
+    printf 'v1\tSecret\t%s\t%s\t' "$name" "$ns"
+    if [[ $input == *'cluster-wide:'* ]]; then printf 'true'; fi
+    if [[ $input == *'stringData:'* ]]; then printf 'forbidden'; fi
+    ;;
+  *) printf 'Unexpected oc operation: %s\n' "$operation" >&2; exit 1 ;;
+esac
