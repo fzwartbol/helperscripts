@@ -58,6 +58,20 @@ fi
 if [[ $1 == -n ]]; then namespace=$2; shift 2; else namespace=''; fi
 operation=$1; shift
 case "$operation" in
+  annotate)
+    [[ "$*" == *'--local --overwrite -f -'* && "$*" == *'sealedsecrets.bitnami.com/namespace-wide-'* ]]
+    input=$(cat)
+    # Model removal of the scope annotations only; preserve other manifest fields.
+    raw=$(printf '%s\n' "$input" | sed '/sealedsecrets.bitnami.com\/\(cluster-wide\|namespace-wide\|strict\):/d; /^  annotations:$/d')
+    if [[ "$*" == *'sealedsecrets.bitnami.com/cluster-wide=true'* ]]; then
+      printf '%s\n' "$raw" | sed '/^  namespace:/a\
+  annotations:\
+    sealedsecrets.bitnami.com/cluster-wide: "true"'
+    else
+      [[ "$*" == *'sealedsecrets.bitnami.com/cluster-wide-'* ]]
+      printf '%s\n' "$raw"
+    fi
+    ;;
   image)
     [[ $context == "$target_context" && $1 == info ]]
     [[ "$*" == *'--filter-by-os=linux/amd64'* ]]

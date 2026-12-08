@@ -37,7 +37,7 @@ git clone -q "$TEST_DIR/remote-b.git" "$TEST_DIR/checkout-b"
 cp -R "$ROOT/templates" "$TEST_DIR/templates"
 cp "$ROOT/reseal-config.conf" "$TEST_DIR/config.conf"
 # These are test-owned paths, emitted as quoted Bash assignments.
-printf '\nCREATE_PR=false\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout-b")\nHARBOR_REGISTRY=harbor.example.test\nHARBOR_TEST_IMAGE="harbor.example.test/private/{application}:test"\n' >> "$TEST_DIR/config.conf"
+printf '\nCREATE_PR=false\nPAUSE_AFTER_PR=false\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout-b")\nHARBOR_REGISTRY=harbor.example.test\nHARBOR_TEST_IMAGE="harbor.example.test/private/{application}:test"\n' >> "$TEST_DIR/config.conf"
 printf 'SEALED_SECRETS_WEB_URL=https://seal.example.test\nENVIRONMENTS=()\nOUTPUT_PATH="overlays/{namespace}/secrets/{secret}.yaml"\nSECRETS=("copy|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE" "override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/original.conf"
 # Old configuration names must fail instead of silently selecting the current cluster.
@@ -191,8 +191,13 @@ grep 'namespace: source-ns' "$TEST_DIR/checkout/overlays/source-ns/secrets/app-a
 export MOCK_MISSING_KEY=true
 expect_failure
 unset MOCK_MISSING_KEY
-sed 's/{{SCOPE}}/cluster-wide/g' "$ROOT/templates/sealed-secret.template" > "$TEST_DIR/templates/sealed-secret.template"
-expect_failure
+# Old/custom templates with wide-scope annotations are normalized before resealing.
+sed '/^  namespace:/a\
+  annotations:\
+    sealedsecrets.bitnami.com/cluster-wide: "true"\
+    sealedsecrets.bitnami.com/namespace-wide: "true"' "$ROOT/templates/sealed-secret.template" > "$TEST_DIR/templates/sealed-secret.template"
+run || fail 'Legacy annotations were not removed for strict sealing'
+if grep 'sealedsecrets.bitnami.com/.*wide:' "$TEST_DIR/checkout/overlays/test-ns/secrets/app-a-secret.yaml"; then fail 'Strict output retained a wide scope'; fi
 cp "$ROOT/templates/sealed-secret.template" "$TEST_DIR/templates/sealed-secret.template"
 # Copy mode for pull secrets use the same template and validate the copied credentials.
 printf '\nSECRETS=("copy|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
@@ -308,10 +313,14 @@ for app in a b; do
   for target in ota prd; do
     sealed=$(git --git-dir="$TEST_DIR/targets-$app.git" show "main:secrets/app-$app-api-key_$target.yaml")
     [[ $sealed == *"name: app-$app-api-key"* ]] || fail 'Secret name changed between targets'
-    expected_ns="app-$app-$target"; expected_scope=namespace-wide; opposite_scope=cluster-wide
-    if [[ $target == ota ]]; then expected_ns=ota-selected; expected_scope=cluster-wide; opposite_scope=namespace-wide; fi
-    [[ $sealed == *"sealedsecrets.bitnami.com/$expected_scope:"* ]] || fail 'Wrong target scope'
-    [[ $sealed != *"sealedsecrets.bitnami.com/$opposite_scope:"* ]] || fail 'Conflicting target scope'
+    expected_ns="app-$app-$target"
+    if [[ $target == ota ]]; then
+      expected_ns=ota-selected
+      [[ $sealed == *'sealedsecrets.bitnami.com/cluster-wide:'* ]] || fail 'OTA must be cluster-wide'
+    else
+      [[ $sealed != *'sealedsecrets.bitnami.com/cluster-wide:'* ]] || fail 'PRD must be strict'
+    fi
+    [[ $sealed != *'sealedsecrets.bitnami.com/namespace-wide:'* ]] || fail 'Unexpected namespace-wide annotation'
     [[ $sealed == *"namespace: $expected_ns"* ]] || fail 'Wrong target namespace'
     [[ $sealed == *"MOCK_${target}-context_${expected_ns}"* ]] || fail 'Wrong sealing cluster'
     grep "^validate-context $target-context/$expected_ns$" "$MOCK_LOG" >/dev/null || fail 'Wrong validation cluster'
@@ -388,7 +397,7 @@ grep '^project prd-context/new-prd-namespace$' "$MOCK_LOG" >/dev/null || fail 'P
 for app in a b; do
   sealed=$(git --git-dir="$TEST_DIR/copy-$app.git" show "main:copy-case/app-$app-harbor-pull_prd.yaml")
   [[ $sealed == *"name: app-$app-harbor-pull"* && $sealed == *'namespace: new-prd-namespace'* ]] || fail 'Copy identity/namespace wrong'
-  [[ $sealed == *'sealedsecrets.bitnami.com/namespace-wide:'* && $sealed != *'sealedsecrets.bitnami.com/cluster-wide:'* ]] || fail 'Copy scope wrong'
+  [[ $sealed != *'sealedsecrets.bitnami.com/namespace-wide:'* && $sealed != *'sealedsecrets.bitnami.com/cluster-wide:'* ]] || fail 'Copy scope wrong'
   [[ $(git --git-dir="$TEST_DIR/copy-$app.git" diff-tree --no-commit-id --name-only -r main | wc -l) == 1 ]] || fail 'Copy should only change PRD file'
   if git --git-dir="$TEST_DIR/copy-$app.git" cat-file -e "main:copy-case/app-$app-harbor-pull_ota.yaml" 2>/dev/null; then fail 'Copy created an OTA file'; fi
   grep "^read-source old-ota-namespace/app-$app-harbor-pull$" "$MOCK_LOG" >/dev/null || fail 'Wrong source namespace'
@@ -424,7 +433,7 @@ unset SECRET_VALUE MOCK_SOURCE_CONTEXT MOCK_SOURCE_NAMESPACE
 export SOURCE_CONTEXT=source-context
 printf 'PASS: integrated OTA Harbor copy to new PRD namespace, same name, no robot re-entry, destination-only commits, mixed copy/override batch.\n'
 unset MOCK_MULTI_TARGETS
-printf 'PASS: automatic OTA/PRD login once per cluster, underscore filenames, same name/value, OTA cluster-wide / PRD namespace-wide scope, per-target namespace/context validation, one commit per app, target failures and collision protection.\n'
+printf 'PASS: automatic OTA/PRD login once per cluster, underscore filenames, same name/value, OTA cluster-wide / PRD strict scope, per-target namespace/context validation, one commit per app, target failures and collision protection.\n'
 
 # Reject a push after adding a new Secret; retain the local commit.
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
@@ -497,6 +506,19 @@ printf '\nAPPLICATIONS=("app-a|git@ssh.example.test:TEAM/app-a.git|release/a&b+#
 run || fail 'Reserved characters in destination branch'
 grep -F '&targetBranch=refs%2Fheads%2Frelease%2Fa%26b%2B%23' "$TEST_DIR/run.log" >/dev/null || fail 'Target branch URL encoding wrong'
 cp "$TEST_DIR/pr.conf" "$TEST_DIR/config.conf"
+# Review pause: Enter continues, q or EOF stops before the next application.
+printf '\nPAUSE_AFTER_PR=true\n' >> "$TEST_DIR/config.conf"
+printf 'q\n' > "$TEST_DIR/review-input"
+run < "$TEST_DIR/review-input" || fail 'Review stop failed'
+grep 'Stopped after app-a' "$TEST_DIR/run.log" >/dev/null || fail 'Quit not acknowledged'
+if grep 'Checking out app-b' "$TEST_DIR/run.log"; then fail 'Quit proceeded to next app'; fi
+run < /dev/null || fail 'EOF stop failed'
+if grep 'Checking out app-b' "$TEST_DIR/run.log"; then fail 'EOF silently continued'; fi
+printf '\n\n' > "$TEST_DIR/review-input"
+run < "$TEST_DIR/review-input" || fail 'Enter did not continue'
+[[ $(grep -c 'Press Enter to continue' "$TEST_DIR/run.log") == 2 ]] || fail 'Missing pause after a PR link'
+grep 'Create pull request \[app-b\]' "$TEST_DIR/run.log" >/dev/null || fail 'Enter did not reach next app'
+[[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Review pause leaked temporary files'
 # Dry run never clones or reads a Secret.
 before=$(wc -l < "$MOCK_LOG")
 bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'PR dry run'
