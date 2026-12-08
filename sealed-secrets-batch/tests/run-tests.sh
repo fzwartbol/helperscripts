@@ -38,7 +38,7 @@ cp -R "$ROOT/templates" "$TEST_DIR/templates"
 cp "$ROOT/reseal-config.conf" "$TEST_DIR/config.conf"
 # These are test-owned paths, emitted as quoted Bash assignments.
 printf '\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout-b")\nHARBOR_REGISTRY=harbor.example.test\nHARBOR_TEST_IMAGE="harbor.example.test/private/{application}:test"\n' >> "$TEST_DIR/config.conf"
-printf 'SEALED_SECRETS_WEB_URL=https://seal.example.test\nTARGETS=()\nOUTPUT_PATH="overlays/{namespace}/secrets/{secret}.yaml"\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE" "override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
+printf 'SEALED_SECRETS_WEB_URL=https://seal.example.test\nTARGETS=()\nOUTPUT_PATH="overlays/{namespace}/secrets/{secret}.yaml"\nSECRETS=("copy|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE" "override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/original.conf"
 run || fail 'Mixed batch'
 [[ $(git --git-dir="$TEST_DIR/remote.git" rev-list --count main) == 2 ]] || fail 'No pushed commit'
@@ -54,7 +54,7 @@ if git -C "$TEST_DIR/checkout" grep -E 'test-only-|oldscope|robot\$' HEAD -- ove
 [[ $(git -C "$TEST_DIR/checkout-b" diff-tree --no-commit-id --name-only -r HEAD | wc -l) == 2 ]] || fail 'Second repo file count'
 [[ ! -e $TEST_DIR/checkout/overlays/test-ns/secrets/app-b-secret.yaml ]] || fail 'App B leaked into app A repo'
 [[ ! -e $TEST_DIR/checkout-b/overlays/test-ns/secrets/app-a-secret.yaml ]] || fail 'App A leaked into app B repo'
-printf 'PASS: existing/override modes, robot authentication, manifest check, and one pushed commit per repository.\n'
+printf 'PASS: copy/override modes, robot authentication, manifest check, and one pushed commit per repository.\n'
 # Resolve and print the executable; explicit paths must bypass a broken PATH copy.
 grep -F "Using oc: $TEST_DIR/bin/oc" "$TEST_DIR/run.log" >/dev/null || fail 'Resolved oc path not printed'
 mkdir "$TEST_DIR/oc tools"
@@ -128,7 +128,7 @@ printf 'PASS: authenticated web API, HTTP/SSO failures, output identity/scope ch
 printf '\nOUTPUT_PATH="../escape/{secret}.yaml"\n' >> "$TEST_DIR/config.conf"
 expect_failure
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nSECRETS=("existing|shared|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+printf '\nSECRETS=("copy|shared|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
 expect_failure
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
 printf 'PASS: path traversal and duplicate names rejected.\n'
@@ -162,9 +162,9 @@ unset SOURCE_CONTEXT
 run || fail 'Override-only required SOURCE_CONTEXT'
 export SOURCE_CONTEXT=source-context
 [[ $(grep -c '^read-source' "$MOCK_LOG") == "$reads_before" ]] || fail 'Override read source values'
-# Existing mode renders from source data, without any environment value.
+# Copy mode renders from source data, without any environment value.
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+printf '\nSECRETS=("copy|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
 unset SECRET_VALUE
 SOURCE_CONTEXT=target-context MOCK_TARGET_CONTEXT=source-context MOCK_SOURCE_NAMESPACE=test-ns MOCK_TARGET_NAMESPACE=source-ns \
   bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" > "$TEST_DIR/run.log" 2>&1 || fail 'Reverse cluster selection'
@@ -175,15 +175,15 @@ unset MOCK_MISSING_KEY
 sed 's/{{SCOPE}}/cluster-wide/g' "$ROOT/templates/sealed-secret.template" > "$TEST_DIR/templates/sealed-secret.template"
 expect_failure
 cp "$ROOT/templates/sealed-secret.template" "$TEST_DIR/templates/sealed-secret.template"
-# Existing pull secrets use the same template and validate the copied credentials.
-printf '\nSECRETS=("existing|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
+# Copy mode for pull secrets use the same template and validate the copied credentials.
+printf '\nSECRETS=("copy|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
 unset HARBOR_USERNAME HARBOR_TOKEN
-run || fail 'Existing pull secret required new robot credentials'
+run || fail 'Copied pull secret required new robot credentials'
 printf 'PASS: override-only skips source; cluster selection reverses; missing source keys fail; existing pull credentials are tested.\n'
 # Custom key names drive both template rendering and source lookup.
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|custom-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
-MOCK_SECRET_KEY=custom-key run || fail 'Custom existing key'
+printf '\nSECRETS=("copy|{application}-secret|templates/sealed-secret.template|custom-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+MOCK_SECRET_KEY=custom-key run || fail 'Custom copied key'
 export SECRET_VALUE='test-only-custom'
 printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|custom-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
 MOCK_SECRET_KEY=custom-key run || fail 'Custom override key'
@@ -193,11 +193,11 @@ printf '\nOUTPUT_PATH="overlays/{namespace}/secret.yaml"\n' >> "$TEST_DIR/config
 export SECRET_VALUE='test-only-custom'
 MOCK_SECRET_KEY=custom-key run || fail 'Same path in different repos'
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout")\n' >> "$TEST_DIR/config.conf"
+printf '\nSECRETS=("copy|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout")\n' >> "$TEST_DIR/config.conf"
 expect_failure
 grep 'Each application must use a different repository' "$TEST_DIR/run.log" >/dev/null || fail 'Wrong duplicate repository failure' 
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\nAPPLICATIONS=("app-a|./checkout" "app-a|./checkout-b")\n' >> "$TEST_DIR/config.conf"
+printf '\nSECRETS=("copy|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\nAPPLICATIONS=("app-a|./checkout" "app-a|./checkout-b")\n' >> "$TEST_DIR/config.conf"
 expect_failure
 grep 'Duplicate application' "$TEST_DIR/run.log" >/dev/null || fail 'Wrong duplicate application failure' 
 unset SECRET_VALUE
@@ -208,7 +208,7 @@ git clone -q --bare "$TEST_DIR/remote-b.git" "$TEST_DIR/url-b.git"
 git --git-dir="$TEST_DIR/url-b.git" branch deploy main
 url_b_main=$(git --git-dir="$TEST_DIR/url-b.git" rev-parse main)
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nAPPLICATIONS=("app-a|file://%s/url-a.git" "app-b|file://%s/url-b.git|deploy")\nSECRETS=("existing|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\nOUTPUT_PATH="url/{secret}.yaml"\n' "$TEST_DIR" "$TEST_DIR" >> "$TEST_DIR/config.conf"
+printf '\nAPPLICATIONS=("app-a|file://%s/url-a.git" "app-b|file://%s/url-b.git|deploy")\nSECRETS=("copy|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\nOUTPUT_PATH="url/{secret}.yaml"\n' "$TEST_DIR" "$TEST_DIR" >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/url.conf"
 run || fail 'Git URL batch'
 git --git-dir="$TEST_DIR/url-a.git" cat-file -e main:url/app-a-new.yaml || fail 'Default branch output missing'
@@ -336,16 +336,16 @@ MOCK_OTA_PROJECT='' run || fail 'Explicit OTA metadata namespace'
 sealed=$(git --git-dir="$TEST_DIR/targets-a.git" show main:secrets/app-a-api-key_ota.yaml)
 [[ $sealed == *'namespace: ota'* && $sealed == *'sealedsecrets.bitnami.com/cluster-wide:'* ]] || fail 'Explicit OTA namespace changed its scope'
 cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
-# Existing mode can also render one source Secret into both target clusters.
-printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+# Copy mode can also render one source Secret into both target clusters.
+printf '\nSECRETS=("copy|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
 unset SECRET_VALUE
-run || fail 'Existing source to multiple targets'
+run || fail 'Copy source to multiple targets'
 unset MOCK_MULTI_TARGETS
 printf 'PASS: automatic OTA/PRD login once per cluster, underscore filenames, same name/value, OTA cluster-wide / PRD namespace-wide scope, per-target namespace/context validation, one commit per app, target failures and collision protection.\n'
 
 # Reject a push after adding a new Secret; retain the local commit.
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nSECRETS=("existing|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+printf '\nSECRETS=("copy|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
 printf '#!/bin/sh\nexit 1\n' > "$TEST_DIR/remote.git/hooks/pre-receive"
 chmod +x "$TEST_DIR/remote.git/hooks/pre-receive"
 remote_before=$(git --git-dir="$TEST_DIR/remote.git" rev-parse main)

@@ -72,7 +72,7 @@ SECRETS=(
 )
 ```
 
-The script builds `HARBOR_AUTH` from your robot name and token using the external auth template. Change `override` to `existing` to copy a source pull Secret instead. The Harbor key stays `.dockerconfigjson`; `KEY_NAME` applies only to generic key/value secrets.
+The script builds `HARBOR_AUTH` from your robot name and token using the external auth template. Change `override` to `copy` to copy a source pull Secret instead. The Harbor key stays `.dockerconfigjson`; `KEY_NAME` applies only to generic key/value secrets.
 
 For an optional generic Secret, use:
 
@@ -88,15 +88,15 @@ SECRETS=(
 ```
 
 - `override`: use supplied values only to create or replace the complete generated Secret.
-- `existing`: read the mapped keys from a live source Secret and fill the same template before sealing for each target cluster.
+- `copy`: read the mapped keys from a live source Secret and fill the same template before sealing for each target cluster.
 
-Each application gets every listed Secret. Add more entries to `SECRETS` for more secret types. The generic `sealed-secret.template` uses `{{SECRET_KEY}}` for the configured key name and `{{SECRET_VALUE_BASE64}}` for its value. In `existing` mode the configured key is also the key read from the source Secret. Values are base64 encoded safely, rather than interpolated as YAML strings. For multiple keys, use a custom text template with those keys and value placeholders, and space-separated mappings such as `username=USERNAME token=TOKEN` (filling `{{USERNAME_BASE64}}` and `{{TOKEN_BASE64}}`).
+Each application gets every listed Secret. Add more entries to `SECRETS` for more secret types. The generic `sealed-secret.template` uses `{{SECRET_KEY}}` for the configured key name and `{{SECRET_VALUE_BASE64}}` for its value. In `copy` mode the configured key is also the key read from the source Secret. Values are base64 encoded safely, rather than interpolated as YAML strings. For multiple keys, use a custom text template with those keys and value placeholders, and space-separated mappings such as `username=USERNAME token=TOKEN` (filling `{{USERNAME_BASE64}}` and `{{TOKEN_BASE64}}`).
 
 Names and paths support `{application}`, `{namespace}`, `{secret}` and `{target}` where applicable. Templates support `{{SECRET_NAME}}`, `{{NAMESPACE}}`, `{{APPLICATION}}`, `{{SCOPE}}`, `{{SECRET_KEY}}` for a single-key template, and mapped base64 values. The config is trusted Bash code: only source configs you control.
 
 ## Copy from another cluster
 
-Change the relevant mode to `existing`, then save the source login before running the script:
+Change the relevant mode to `copy`, then save the source login before running the script:
 
 ```bash
 oc login https://api.source.example.com:6443 --web

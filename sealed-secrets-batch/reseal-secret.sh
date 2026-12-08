@@ -73,8 +73,8 @@ render_template() {
   content=${content//\{\{NAMESPACE\}\}/$NAMESPACE}
   content=${content//\{\{APPLICATION\}\}/$application}
   content=${content//\{\{SCOPE\}\}/$SCOPE}
-  if [[ $mode == existing ]]; then
-    : "${SOURCE_CONTEXT:?Set SOURCE_CONTEXT from the source login before running existing mode.}"
+  if [[ $mode == copy ]]; then
+    : "${SOURCE_CONTEXT:?Set SOURCE_CONTEXT from the source login before running copy mode.}"
     raw=$(source_oc -n "${SOURCE_NAMESPACE:-$(source_oc project -q)}" get secret "$name" -o json)
   fi
   IFS=' ' read -r -a pairs <<< "$bindings"
@@ -84,7 +84,7 @@ render_template() {
     content=${content//\{\{SECRET_KEY\}\}/$key}
     placeholder="{{${variable}_BASE64}}"
     [[ $content == *"$placeholder"* ]] || die "Unused or duplicate mapping: $binding"
-    if [[ $mode == existing ]]; then
+    if [[ $mode == copy ]]; then
       escaped=${key//./\\.}
       value=$(printf '%s' "$raw" | secret_field "{.data.$escaped}" --allow-missing-template-keys=false)
     elif [[ $variable == HARBOR_AUTH && -z ${HARBOR_AUTH:-} ]]; then
@@ -297,7 +297,7 @@ main() {
         relative=$(expand "$target_output" "$application" "$name")
         valid_name "$name" || die "Invalid Secret name: $name"
         check_output "$relative"
-        case "$mode" in existing|override) ;; *) die "Use existing or override: $mode" ;; esac
+        case "$mode" in copy|override) ;; *) die "Use copy or override: $mode" ;; esac
         identity="$TARGET_CONTEXT/$NAMESPACE/$name"
         [[ $seen_names != *"|$identity|"* && $seen_paths != *"|$relative|"* ]] || die 'Duplicate Secret name or output path.'
         seen_names="$seen_names$identity|"; seen_paths="$seen_paths$relative|"
