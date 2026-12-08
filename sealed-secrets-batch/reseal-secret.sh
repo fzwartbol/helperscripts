@@ -23,6 +23,14 @@ valid_name() {
 }
 source_oc() { "$OC_BIN" --context="$SOURCE_CONTEXT" "$@"; }
 target_oc() { "$OC_BIN" --context="$TARGET_CONTEXT" "$@"; }
+select_project() {
+  valid_namespace "$NAMESPACE" || die "Invalid namespace for $TARGET."
+  target_oc project "$NAMESPACE" || die "Cannot select project $NAMESPACE on $TARGET."
+  # oc project can create/switch contexts; capture the selected one for subsequent calls.
+  TARGET_CONTEXT=$("$OC_BIN" config current-context)
+  [[ -n $TARGET_CONTEXT && $(target_oc project -q) == "$NAMESPACE" ]] \
+    || die "Project selection did not select $NAMESPACE on $TARGET."
+}
 web_api() {
   local endpoint=$1 token status response="$WORK_DIR/web-response" headers="$WORK_DIR/web-headers"
   local -a options=()
@@ -236,6 +244,7 @@ main() {
         "$OC_BIN" login "$cluster" --web
         TARGET_CONTEXT=$("$OC_BIN" config current-context)
         [[ -n $TARGET_CONTEXT ]] || die "No login context returned for $TARGET."
+        if [[ -n $NAMESPACE && $NAMESPACE != *'{application}'* ]]; then select_project; fi
       fi
       if [[ $TARGET == ota && -z $NAMESPACE ]]; then
         NAMESPACE=ota # Dry-run placeholder; the real run uses the OTA login's project.
@@ -321,7 +330,10 @@ main() {
       [[ $WEB_URL == https://?* && $WEB_URL != *'@'* && $WEB_URL != *'?'* && $WEB_URL != *'#'* && -z $extra ]] || die 'Use an HTTPS web GUI base URL without credentials or query parameters.'
       SCOPE=namespace-wide
       if [[ $TARGET == ota ]]; then SCOPE=cluster-wide; fi
-      NAMESPACE=${NAMESPACE//\{application\}/$application}
+      if [[ $NAMESPACE == *'{application}'* ]]; then
+        NAMESPACE=${NAMESPACE//\{application\}/$application}
+        if [[ $dry != --dry-run ]]; then select_project; fi
+      fi
       valid_namespace "$NAMESPACE" || die "Invalid namespace for $TARGET."
       if [[ $dry != --dry-run ]]; then target_oc whoami >/dev/null; fi
       for definition in "${SECRETS[@]}"; do

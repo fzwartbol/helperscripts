@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source_context=${MOCK_SOURCE_CONTEXT:-${SOURCE_CONTEXT:-source-context}}
+source_context=${source_context%%/*}
 target_context=${MOCK_TARGET_CONTEXT:-target-context}
 source_ns=${MOCK_SOURCE_NAMESPACE:-source-ns}
 if [[ $1 == login ]]; then
@@ -22,11 +23,14 @@ fi
 if [[ "$*" == 'config current-context' ]]; then [[ ${MOCK_NO_CURRENT:-false} == false ]]; printf '%s\n' "$target_context"; exit 0; fi
 [[ $1 == --context=* ]]
 context=${1#*=}
+selected_context=$context
+context=${context%%/*}
 if [[ ${MOCK_MULTI_TARGETS:-false} == true ]]; then
   case "$context" in ota-context|prd-context) target_context=$context ;; esac
 fi
 shift
 if [[ "$*" == 'project -q' ]]; then
+  if [[ $selected_context == */* ]]; then printf '%s' "${selected_context#*/}"; exit 0; fi
   if [[ ${MOCK_NO_PROJECT:-} == target && $context == "$target_context" ]]; then exit 0; fi
   if [[ ${MOCK_MULTI_TARGETS:-false} == true && $context == ota-context ]]; then
     printf '%s' "${MOCK_OTA_PROJECT-ota-selected}"; exit 0
@@ -35,9 +39,20 @@ if [[ "$*" == 'project -q' ]]; then
   else printf '%s' "$source_ns"; fi
   exit 0
 fi
+if [[ $1 == project ]]; then
+  [[ $# == 2 && $2 != *'{'* ]]
+  printf 'project %s/%s\n' "$context" "$2" >> "$MOCK_LOG"
+  [[ ${MOCK_PROJECT_FAIL:-} != "$2" ]] || exit 1
+  printf '%s/%s' "$context" "$2" > "$MOCK_LOG.context"
+  printf 'Now using project "%s"\n' "$2"
+  exit 0
+fi
 if [[ $1 == whoami ]]; then
   [[ ${MOCK_LOGIN_FAIL:-} != target && ${MOCK_LOGIN_FAIL:-} != "$context" ]] || exit 1
-  if [[ ${2:-} == -t ]]; then printf 'mock-token-%s' "$context"; else printf 'test-user\n'; fi
+  if [[ ${2:-} == -t ]]; then
+    printf 'token-context %s\n' "$selected_context" >> "$MOCK_LOG"
+    printf 'mock-token-%s' "$context"
+  else printf 'test-user\n'; fi
   exit 0
 fi
 if [[ $1 == -n ]]; then namespace=$2; shift 2; else namespace=''; fi
