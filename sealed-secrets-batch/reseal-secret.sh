@@ -49,6 +49,7 @@ render_template() {
   for binding in "${pairs[@]}"; do
     key=${binding%%=*}; variable=${binding#*=}
     [[ $binding == *=* && $key =~ ^[A-Za-z0-9._-]+$ && $variable =~ ^[A-Z][A-Z0-9_]*$ ]] || die "Use key=VARIABLE mappings."
+    content=${content//\{\{SECRET_KEY\}\}/$key}
     placeholder="{{${variable}_BASE64}}"
     [[ $content == *"$placeholder"* ]] || die "Unused or duplicate mapping: $binding"
     if [[ $mode == existing ]]; then
@@ -123,9 +124,9 @@ check_output() {
   [[ ! -e $current || -f $current ]] || die "Output is not a regular file: $relative"
 }
 main() {
-  local config=$1 dry=${2:-} application definition mode name template bindings extra relative branch root
-  local seen_names='|' seen_paths='|'
-  local -a paths=()
+  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged
+  local seen_names='|' seen_paths='|' seen_apps='|'
+  local -a paths=() repositories=() applications=() branches=()
   cd -- "$(dirname -- "$config")"
   source "./$(basename -- "$config")" # Trusted Bash config.
   set +x
@@ -134,28 +135,40 @@ main() {
   TARGET_CONTEXT=$(oc config current-context)
   NAMESPACE=$(target_oc project -q)
   valid_namespace "$NAMESPACE" || die 'Run oc project NAMESPACE first.'
-  CHECKOUT=$(cd -- "$REPO" && pwd -P)
   [[ ${#APPLICATIONS[@]} -gt 0 && ${#SECRETS[@]} -gt 0 ]] || die 'The batch is empty.'
   [[ $PUSH == true || $PUSH == false ]] || die 'PUSH must be true or false.'
   if [[ $dry != --dry-run ]]; then
     target_oc whoami >/dev/null
-    root=$(git -C "$CHECKOUT" rev-parse --show-toplevel)
-    [[ $(cd -- "$root" && pwd -P) == "$CHECKOUT" ]] || die 'REPO must point to the Git checkout root.'
-    [[ -z $(git -C "$CHECKOUT" status --porcelain --untracked-files=all) ]] || die 'Commit or stash repo changes first.'
-    branch=$(git -C "$CHECKOUT" symbolic-ref --short HEAD)
-    if [[ $PUSH == true ]]; then
-      git -C "$CHECKOUT" fetch origin "refs/heads/$branch"
-      git -C "$CHECKOUT" merge-base --is-ancestor HEAD FETCH_HEAD || die 'Push or resolve existing local commits first.'
-      git -C "$CHECKOUT" merge --ff-only FETCH_HEAD
-    fi
     umask 077
     WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/reseal-secrets.XXXXXXXX")
     DECODE_FLAG=--decode
     if ! printf '' | base64 --decode >/dev/null 2>&1; then DECODE_FLAG=-D; fi
   fi
   # Expand and process each entry once. Only ciphertext goes into the output directory.
-  for application in "${APPLICATIONS[@]}"; do
+  for entry in "${APPLICATIONS[@]}"; do
+    IFS='|' read -r application repo extra <<< "$entry"
     valid_namespace "$application" || die 'Invalid application name.'
+    [[ -n $repo && -z $extra ]] || die 'Use application|repository-checkout entries.'
+    CHECKOUT=$(cd -- "$repo" && pwd -P)
+    for root in "${repositories[@]+"${repositories[@]}"}"; do
+      [[ $root != "$CHECKOUT" ]] || die 'Each application must use a different repository.'
+    done
+    [[ $seen_apps != *"|$application|"* ]] || die 'Duplicate application.'
+    seen_apps="$seen_apps$application|"
+    branch=''
+    if [[ $dry != --dry-run ]]; then
+      root=$(git -C "$CHECKOUT" rev-parse --show-toplevel)
+      [[ $(cd -- "$root" && pwd -P) == "$CHECKOUT" ]] || die 'Repository path must point to the Git checkout root.'
+      [[ -z $(git -C "$CHECKOUT" status --porcelain --untracked-files=all) ]] || die 'Commit or stash repo changes first.'
+      branch=$(git -C "$CHECKOUT" symbolic-ref --short HEAD)
+      if [[ $PUSH == true ]]; then
+        git -C "$CHECKOUT" fetch origin "refs/heads/$branch"
+        git -C "$CHECKOUT" merge-base --is-ancestor HEAD FETCH_HEAD || die 'Push or resolve existing local commits first.'
+        git -C "$CHECKOUT" merge --ff-only FETCH_HEAD
+      fi
+    fi
+    repositories+=("$CHECKOUT"); applications+=("$application"); branches+=("$branch")
+    seen_paths='|'
     for definition in "${SECRETS[@]}"; do
       IFS='|' read -r mode name template bindings extra <<< "$definition"
       [[ -z $extra && -n $template && -n $bindings ]] || die 'Use mode|name|template|key=VARIABLE mappings.'
@@ -167,30 +180,37 @@ main() {
       case "$mode" in existing|override) ;; *) die "Use existing or override: $mode" ;; esac
       [[ $seen_names != *"|$name|"* && $seen_paths != *"|$relative|"* ]] || die 'Duplicate Secret name or output path.'
       seen_names="$seen_names$name|"; seen_paths="$seen_paths$relative|"
-      paths+=("$relative")
+      paths+=("$application/$relative")
       printf '[%s] %s/%s -> %s\n' "$mode" "$NAMESPACE" "$name" "$relative" >&2
       [[ $dry != --dry-run ]] || continue
-      mkdir -p -- "$WORK_DIR/output/$(dirname -- "$relative")"
+      mkdir -p -- "$WORK_DIR/output/$application/$(dirname -- "$relative")"
       render_template "$mode" "$name" "$application" "$template" "$bindings" \
-        | seal_input "$name" "$application" > "$WORK_DIR/output/$relative"
-      [[ -s $WORK_DIR/output/$relative ]] || die 'kubeseal returned empty output.'
-      seal --validate < "$WORK_DIR/output/$relative" > /dev/null
+        | seal_input "$name" "$application" > "$WORK_DIR/output/$application/$relative"
+      [[ -s $WORK_DIR/output/$application/$relative ]] || die 'kubeseal returned empty output.'
+      seal --validate < "$WORK_DIR/output/$application/$relative" > /dev/null
     done
   done
   [[ $dry != --dry-run ]] || return 0
-  # Publish only after every Secret passes validation.
-  for relative in "${paths[@]}"; do
-    check_output "$relative"
-    mkdir -p -- "$CHECKOUT/$(dirname -- "$relative")"
-    cp -- "$WORK_DIR/output/$relative" "$CHECKOUT/$relative"
+  # Validate the whole batch first; then commit and push once per app repository.
+  for ((index=0; index<${#repositories[@]}; index++)); do
+    CHECKOUT=${repositories[$index]}; application=${applications[$index]}; branch=${branches[$index]}
+    local -a repo_paths=()
+    for staged in "${paths[@]}"; do
+      [[ $staged == "$application/"* ]] || continue
+      relative=${staged#*/}
+      check_output "$relative"
+      mkdir -p -- "$CHECKOUT/$(dirname -- "$relative")"
+      cp -- "$WORK_DIR/output/$staged" "$CHECKOUT/$relative"
+      repo_paths+=("$relative")
+    done
+    git --literal-pathspecs -C "$CHECKOUT" add -- "${repo_paths[@]}"
+    if git -C "$CHECKOUT" diff --cached --quiet; then printf 'No changes: %s\n' "$application"; continue; fi
+    git -C "$CHECKOUT" commit -m "${COMMIT_MESSAGE:-Update sealed secrets}"
+    if [[ $PUSH == true ]]; then
+      git -C "$CHECKOUT" -c push.followTags=false push origin "HEAD:refs/heads/$branch" \
+        || die "Push failed for $application. Its local commit is retained; earlier repositories may already be pushed."
+    fi
   done
-  git --literal-pathspecs -C "$CHECKOUT" add -- "${paths[@]}"
-  if git -C "$CHECKOUT" diff --cached --quiet; then printf 'No changes.\n'; return 0; fi
-  git -C "$CHECKOUT" commit -m "${COMMIT_MESSAGE:-Update sealed secrets}"
-  if [[ $PUSH == true ]]; then
-    git -C "$CHECKOUT" -c push.followTags=false push origin "HEAD:refs/heads/$branch" \
-      || die 'Push failed. The local commit is retained; resolve and push it manually.'
-  fi
 }
 # One optional config argument; create and replace follow the same path.
 if (( $# > 2 )) || [[ -n ${2:-} && $2 != --dry-run ]]; then

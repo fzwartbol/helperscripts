@@ -47,7 +47,7 @@ case "$operation" in
   create)
     [[ $context == "$target_context" && "$*" == *'--dry-run=client'* ]]
     input=$(cat)
-    if [[ "$*" == *'jsonpath={.data.api-key}'* ]]; then
+    if [[ "$*" == *"jsonpath={.data.${MOCK_SECRET_KEY:-api-key}}"* ]]; then
       [[ "$*" == *'--allow-missing-template-keys=false'* && ${MOCK_MISSING_KEY:-false} == false ]]
       printf '%s\n' "$input" | sed -n 's/^api-key=//p'
       exit 0
@@ -65,8 +65,8 @@ case "$operation" in
     [[ $input != *oldscope=true* ]]
     if [[ $name == *-api-key || $name == *-secret || $name == *-new || $name == shared ]]; then
       expected=$MOCK_SOURCE_KEY
-      if [[ $name == *-api-key ]]; then expected=$(printf '%s' "$API_KEY" | base64 | tr -d '\r\n'); fi
-      actual=$(printf '%s\n' "$input" | sed -n 's/^  api-key: "\(.*\)"$/\1/p')
+      if [[ $name == *-api-key ]]; then expected=$(printf '%s' "$SECRET_VALUE" | base64 | tr -d '\r\n'); fi
+      actual=$(printf '%s\n' "$input" | sed -n "s/^  \"${MOCK_SECRET_KEY:-api-key}\": \"\\(.*\\)\"$/\\1/p")
       [[ $actual == "$expected" ]] || { printf 'Value did not round-trip\n' >&2; exit 1; }
     fi
     printf 'v1\tSecret\t%s\t%s\t' "$name" "$ns"

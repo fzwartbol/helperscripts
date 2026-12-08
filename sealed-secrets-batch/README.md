@@ -1,43 +1,48 @@
 # Sealed Secrets batch
 
-One Bash script to create or replace namespace-wide Bitnami Sealed Secrets and commit the batch to an existing Git checkout. Works with a GitHub or Bitbucket remote. Secret layouts are ordinary `.template` text files.
+One Bash script to create or replace namespace-wide Bitnami Sealed Secrets and commit the batch to existing Git checkouts, one application per repository. Works with a GitHub or Bitbucket remote. Secret layouts are ordinary `.template` text files.
 
 ## Quick start
 
 Requires Bash 3.2+, `oc`, `kubeseal`, Git and standard shell utilities. Use Terminal on macOS or Git Bash on Windows. The target cluster must already have Bitnami Sealed Secrets installed.
 
-1. Clone your deployment repository and select the branch that should receive the generated files.
-2. Copy `reseal-config.conf` to `local.conf`. Set `REPO` to that checkout's root, then set `APPLICATIONS`, `SECRETS` and `OUTPUT_PATH`. Relative paths are resolved from the config's directory.
+1. Clone each application repository and select its destination branch.
+2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|checkout-path` entries, then set `KEY_NAME`, `SECRETS` and `OUTPUT_PATH`. Relative paths are resolved from the config's directory.
 3. Log in, select the namespace, and supply your values:
 
 ```bash
 oc login https://api.target.example.com:6443
 oc project my-namespace
-read -rs -p 'API key: ' API_KEY; printf '\n'
-export API_KEY
+read -rs -p 'Secret value: ' SECRET_VALUE; printf '\n'
+export SECRET_VALUE
 bash reseal-secret.sh local.conf --dry-run
 bash reseal-secret.sh local.conf
-unset API_KEY
+unset SECRET_VALUE
 ```
 
-The dry run lists destinations without reading or sealing secrets. A normal run renders and validates every entry before copying encrypted files into the deployment checkout, creating one commit, and pushing its current branch to `origin`. Set `PUSH=false` for a local commit only. The checkout must be clean; with pushing enabled its branch must already exist on origin and have no unpushed commits.
+The dry run lists destinations without reading or sealing secrets. A normal run renders and validates every entry before copying encrypted files into each application's checkout, creating one commit per changed repository, and pushing each current branch to its own `origin`. Set `PUSH=false` for a local commit only. Each checkout must be clean; with pushing enabled its branch must already exist on origin and have no unpushed commits. Pushes across repositories are sequential, not atomic: a later push can fail after earlier ones succeed; the error identifies the repository to resolve.
 
 Nothing is applied to the cluster. Your usual deployment process applies the generated files. Replacement is complete at the generated manifest level; reconciliation of an existing live Secret follows your controller/GitOps configuration.
 
 ## Two modes
 
 ```bash
+APPLICATIONS=(
+  'app-one|../app-one'
+  'app-two|../app-two'
+)
+KEY_NAME='database-password'
 SECRETS=(
-  'override|{application}-secret|templates/api-key-secret.template|api-key=API_KEY'
+  "override|{application}-secret|templates/sealed-secret.template|${KEY_NAME}=SECRET_VALUE"
 )
 ```
 
 - `override`: use supplied values only to create or replace the complete generated Secret.
 - `existing`: read the mapped keys from a live source Secret and fill the same template before sealing for the target cluster.
 
-Each application gets every listed Secret. Add more entries to `SECRETS` for more secret types. A mapping such as `api-key=API_KEY` fills `{{API_KEY_BASE64}}` in the template. Values are base64 encoded safely, rather than interpolated as YAML strings. For multiple keys use space-separated mappings, such as `username=USERNAME token=TOKEN`.
+Each application gets every listed Secret. Add more entries to `SECRETS` for more secret types. The generic `sealed-secret.template` uses `{{SECRET_KEY}}` for the configured key name and `{{SECRET_VALUE_BASE64}}` for its value. In `existing` mode the configured key is also the key read from the source Secret. Values are base64 encoded safely, rather than interpolated as YAML strings. For multiple keys, use a custom text template with those keys and value placeholders, and space-separated mappings such as `username=USERNAME token=TOKEN` (filling `{{USERNAME_BASE64}}` and `{{TOKEN_BASE64}}`).
 
-Names and paths support `{application}`, `{namespace}` and `{secret}` where applicable. Templates support `{{SECRET_NAME}}`, `{{NAMESPACE}}`, `{{APPLICATION}}` and mapped base64 values. The config is trusted Bash code: only source configs you control.
+Names and paths support `{application}`, `{namespace}` and `{secret}` where applicable. Templates support `{{SECRET_NAME}}`, `{{NAMESPACE}}`, `{{APPLICATION}}`, `{{SECRET_KEY}}` for a single-key template, and mapped base64 values. The config is trusted Bash code: only source configs you control.
 
 ## Copy from another cluster
 
@@ -82,6 +87,6 @@ The controller is the Bitnami component that decrypts Sealed Secrets inside the 
 bash tests/run-tests.sh
 ```
 
-Offline tests use mock `oc`/`kubeseal` commands and real temporary Git repositories. They cover batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/Harbor integration and execution on macOS/Windows have not been verified here.
+Offline tests use mock `oc`/`kubeseal` commands and real temporary Git repositories. They cover separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/Harbor integration and execution on macOS/Windows have not been verified here.
 
 Keep real secret values out of Git and do not run the script with shell tracing enabled. Encryption is randomized, so resealing unchanged values can still produce a new commit.

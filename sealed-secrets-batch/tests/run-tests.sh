@@ -21,6 +21,7 @@ run() { bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" > "$TEST_DIR/run.l
 expect_failure() {
   if run; then fail 'Expected failure'; fi
   [[ -z $(git -C "$TEST_DIR/checkout" status --porcelain) ]] || fail 'Checkout changed on generation failure'
+  [[ -z $(git -C "$TEST_DIR/checkout-b" status --porcelain) ]] || fail 'Second checkout changed on generation failure'
   [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Temporary files leaked'
 }
 git init --bare --initial-branch=main "$TEST_DIR/remote.git" >/dev/null
@@ -31,23 +32,29 @@ git -C "$TEST_DIR/seed" commit -qm initial
 git -C "$TEST_DIR/seed" remote add origin "$TEST_DIR/remote.git"
 git -C "$TEST_DIR/seed" push -q origin main
 git clone -q "$TEST_DIR/remote.git" "$TEST_DIR/checkout"
+git clone -q --bare "$TEST_DIR/remote.git" "$TEST_DIR/remote-b.git"
+git clone -q "$TEST_DIR/remote-b.git" "$TEST_DIR/checkout-b"
 cp -R "$ROOT/templates" "$TEST_DIR/templates"
 cp "$ROOT/reseal-config.conf" "$TEST_DIR/config.conf"
 # These are test-owned paths, emitted as quoted Bash assignments.
-printf '\nAPPLICATIONS=(app-a app-b)\nHARBOR_REGISTRY=harbor.example.test\nHARBOR_TEST_IMAGE="harbor.example.test/private/{application}:test"\n' >> "$TEST_DIR/config.conf"
-printf 'REPO=./checkout\nSECRETS=("existing|{application}-secret|templates/api-key-secret.template|api-key=API_KEY" "override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
+printf '\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout-b")\nHARBOR_REGISTRY=harbor.example.test\nHARBOR_TEST_IMAGE="harbor.example.test/private/{application}:test"\n' >> "$TEST_DIR/config.conf"
+printf 'SECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE" "override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/original.conf"
 run || fail 'Mixed batch'
 [[ $(git --git-dir="$TEST_DIR/remote.git" rev-list --count main) == 2 ]] || fail 'No pushed commit'
-[[ $(git -C "$TEST_DIR/checkout" diff-tree --no-commit-id --name-only -r HEAD | wc -l) == 4 ]] || fail 'Wrong file count'
+[[ $(git -C "$TEST_DIR/checkout" diff-tree --no-commit-id --name-only -r HEAD | wc -l) == 2 ]] || fail 'Wrong file count'
 [[ $(grep -c '^image-info$' "$MOCK_LOG") == 2 ]] || fail 'Missing oc image info checks'
 [[ $(grep -c '^validate$' "$MOCK_LOG") == 4 ]] || fail 'Missing controller validation'
 [[ $(grep -c '^read-source source-ns/' "$MOCK_LOG") == 2 ]] || fail 'Existing secrets not read from source'
 [[ $(grep -c '^seal-target test-ns/' "$MOCK_LOG") == 4 ]] || fail 'Secrets not sealed for target'
-grep 'namespace: test-ns' "$TEST_DIR/checkout/apps/app-a/overlays/test-ns/secrets/app-a-secret.yaml" >/dev/null || fail 'Target namespace not written'
-if git -C "$TEST_DIR/checkout" grep -E 'test-only-|oldscope|robot\$' HEAD -- apps; then fail 'Plaintext committed'; fi
+grep 'namespace: test-ns' "$TEST_DIR/checkout/overlays/test-ns/secrets/app-a-secret.yaml" >/dev/null || fail 'Target namespace not written'
+if git -C "$TEST_DIR/checkout" grep -E 'test-only-|oldscope|robot\$' HEAD -- overlays; then fail 'Plaintext committed'; fi
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Temporary files leaked'
-printf 'PASS: existing/override modes, robot authentication, manifest check, and one pushed commit.\n'
+[[ $(git --git-dir="$TEST_DIR/remote-b.git" rev-list --count main) == 2 ]] || fail 'Second repo not pushed'
+[[ $(git -C "$TEST_DIR/checkout-b" diff-tree --no-commit-id --name-only -r HEAD | wc -l) == 2 ]] || fail 'Second repo file count'
+[[ ! -e $TEST_DIR/checkout/overlays/test-ns/secrets/app-b-secret.yaml ]] || fail 'App B leaked into app A repo'
+[[ ! -e $TEST_DIR/checkout-b/overlays/test-ns/secrets/app-a-secret.yaml ]] || fail 'App A leaked into app B repo'
+printf 'PASS: existing/override modes, robot authentication, manifest check, and one pushed commit per repository.\n'
 export MOCK_NO_PROJECT=target
 expect_failure
 unset MOCK_NO_PROJECT
@@ -55,7 +62,7 @@ export CONTROLLER_NAME=custom-sealer CONTROLLER_NAMESPACE=security
 run || fail 'Optional controller overrides'
 unset CONTROLLER_NAME CONTROLLER_NAMESPACE
 MOCK_TARGET_NAMESPACE=changed-ns run || fail 'Selected project not used'
-grep 'namespace: changed-ns' "$TEST_DIR/checkout/apps/app-a/overlays/changed-ns/secrets/app-a-secret.yaml" >/dev/null || fail 'Namespace not read from login file'
+grep 'namespace: changed-ns' "$TEST_DIR/checkout/overlays/changed-ns/secrets/app-a-secret.yaml" >/dev/null || fail 'Namespace not read from login file'
 printf 'PASS: project selection controls namespace; missing project rejected; controller defaults and overrides.\n'
 for cluster in source target; do
   export MOCK_LOGIN_FAIL=$cluster
@@ -78,7 +85,7 @@ printf 'PASS: bad credentials, denied pull, public image, source and validation 
 printf '\nOUTPUT_PATH="../escape/{secret}.yaml"\n' >> "$TEST_DIR/config.conf"
 expect_failure
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nSECRETS=("existing|shared|templates/api-key-secret.template|api-key=API_KEY")\n' >> "$TEST_DIR/config.conf"
+printf '\nSECRETS=("existing|shared|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
 expect_failure
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
 printf 'PASS: path traversal and duplicate names rejected.\n'
@@ -95,15 +102,15 @@ bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run
 [[ $(wc -l < "$MOCK_LOG") == "$before" ]] || fail 'Dry run contacted a cluster'
 printf 'PASS: symlink destination rejected; dry run does not read or seal Secrets.\n'
 # Environment values must survive quoting, repeated placeholders, and newlines.
-export API_KEY=$'test-only-"key\\$!:value=with=equals\nsecond line'
-printf '\nSECRETS=("override|{application}-api-key|templates/api-key-secret.template|api-key=API_KEY")\n' >> "$TEST_DIR/config.conf"
+export SECRET_VALUE=$'test-only-"key\\$!:value=with=equals\nsecond line'
+printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
 run || fail 'Template type'
-unset API_KEY
+unset SECRET_VALUE
 expect_failure
-export API_KEY='test-only-next'
-printf '\n  unresolved: "{{TYPO}}"\n' >> "$TEST_DIR/templates/api-key-secret.template"
+export SECRET_VALUE='test-only-next'
+printf '\n  unresolved: "{{TYPO}}"\n' >> "$TEST_DIR/templates/sealed-secret.template"
 expect_failure
-cp "$ROOT/templates/api-key-secret.template" "$TEST_DIR/templates/api-key-secret.template"
+cp "$ROOT/templates/sealed-secret.template" "$TEST_DIR/templates/sealed-secret.template"
 printf 'PASS: environment templates, missing values and unresolved placeholders.\n'
 # Override-only runs never need a source connection.
 reads_before=$(grep -c '^read-source' "$MOCK_LOG")
@@ -114,26 +121,48 @@ export SOURCE_CONTEXT=source-context
 [[ $(grep -c '^read-source' "$MOCK_LOG") == "$reads_before" ]] || fail 'Override read source values'
 # Existing mode renders from source data, without any environment value.
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nSECRETS=("existing|{application}-secret|templates/api-key-secret.template|api-key=API_KEY")\n' >> "$TEST_DIR/config.conf"
-unset API_KEY
+printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+unset SECRET_VALUE
 SOURCE_CONTEXT=target-context MOCK_TARGET_CONTEXT=source-context MOCK_SOURCE_NAMESPACE=test-ns MOCK_TARGET_NAMESPACE=source-ns \
   bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" > "$TEST_DIR/run.log" 2>&1 || fail 'Reverse cluster selection'
-grep 'namespace: source-ns' "$TEST_DIR/checkout/apps/app-a/overlays/source-ns/secrets/app-a-secret.yaml" >/dev/null || fail 'Wrong namespace after reverse selection'
+grep 'namespace: source-ns' "$TEST_DIR/checkout/overlays/source-ns/secrets/app-a-secret.yaml" >/dev/null || fail 'Wrong namespace after reverse selection'
 export MOCK_MISSING_KEY=true
 expect_failure
 unset MOCK_MISSING_KEY
-awk '{print} /namespace:/ {print "  annotations:"; print "    sealedsecrets.bitnami.com/cluster-wide: \"true\""}' "$TEST_DIR/templates/api-key-secret.template" > "$TEST_DIR/annotated.template"
-cp "$TEST_DIR/annotated.template" "$TEST_DIR/templates/api-key-secret.template"
+awk '{print} /namespace:/ {print "  annotations:"; print "    sealedsecrets.bitnami.com/cluster-wide: \"true\""}' "$TEST_DIR/templates/sealed-secret.template" > "$TEST_DIR/annotated.template"
+cp "$TEST_DIR/annotated.template" "$TEST_DIR/templates/sealed-secret.template"
 expect_failure
-cp "$ROOT/templates/api-key-secret.template" "$TEST_DIR/templates/api-key-secret.template"
+cp "$ROOT/templates/sealed-secret.template" "$TEST_DIR/templates/sealed-secret.template"
 # Existing pull secrets use the same template and validate the copied credentials.
 printf '\nSECRETS=("existing|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
 unset HARBOR_USERNAME HARBOR_TOKEN
 run || fail 'Existing pull secret required new robot credentials'
 printf 'PASS: override-only skips source; cluster selection reverses; missing source keys fail; existing pull credentials are tested.\n'
+# Custom key names drive both template rendering and source lookup.
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|custom-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+MOCK_SECRET_KEY=custom-key run || fail 'Custom existing key'
+export SECRET_VALUE='test-only-custom'
+printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|custom-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+MOCK_SECRET_KEY=custom-key run || fail 'Custom override key'
+unset SECRET_VALUE
+# Same output path is fine across repositories; duplicate app/repo entries are not.
+printf '\nOUTPUT_PATH="overlays/{namespace}/secret.yaml"\n' >> "$TEST_DIR/config.conf"
+export SECRET_VALUE='test-only-custom'
+MOCK_SECRET_KEY=custom-key run || fail 'Same path in different repos'
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout")\n' >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'Each application must use a different repository' "$TEST_DIR/run.log" >/dev/null || fail 'Wrong duplicate repository failure' 
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\nAPPLICATIONS=("app-a|./checkout" "app-a|./checkout-b")\n' >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'Duplicate application' "$TEST_DIR/run.log" >/dev/null || fail 'Wrong duplicate application failure' 
+unset SECRET_VALUE
+printf 'PASS: configurable keys, separate repositories, repeated relative paths, duplicate app/repo rejection.\n'
 # Reject a push after adding a new Secret; retain the local commit.
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
-printf '\nSECRETS=("existing|{application}-new|templates/api-key-secret.template|api-key=API_KEY")\n' >> "$TEST_DIR/config.conf"
+printf '\nSECRETS=("existing|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
 printf '#!/bin/sh\nexit 1\n' > "$TEST_DIR/remote.git/hooks/pre-receive"
 chmod +x "$TEST_DIR/remote.git/hooks/pre-receive"
 remote_before=$(git --git-dir="$TEST_DIR/remote.git" rev-parse main)
