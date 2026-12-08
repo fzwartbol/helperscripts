@@ -135,9 +135,9 @@ check_output() {
   [[ ! -e $current || -f $current ]] || die "Output is not a regular file: $relative"
 }
 main() {
-  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id target_definition target_output identity
+  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id target_definition target_output identity cluster
   local seen_names='|' seen_paths='|' seen_apps='|'
-  local -a paths=() repositories=() applications=() branches=() repo_ids=() clone_options=()
+  local -a paths=() repositories=() applications=() branches=() repo_ids=() clone_options=() resolved_targets=()
   cd -- "$(dirname -- "$config")"
   TARGETS=()
   source "./$(basename -- "$config")" # Trusted Bash config.
@@ -149,7 +149,23 @@ main() {
     TARGET_CONTEXT=$(oc config current-context)
     NAMESPACE=$(target_oc project -q)
     valid_namespace "$NAMESPACE" || die 'Run oc project NAMESPACE first.'
-    TARGETS=("current|$TARGET_CONTEXT|$NAMESPACE|$OUTPUT_PATH")
+    resolved_targets=("current|$TARGET_CONTEXT|$NAMESPACE|$OUTPUT_PATH")
+  else
+    # Log in once per target, before processing apps; retain the resulting contexts.
+    for target_definition in "${TARGETS[@]}"; do
+      IFS='|' read -r TARGET cluster NAMESPACE target_output extra <<< "$target_definition"
+      valid_namespace "$TARGET" || die 'Invalid target name.'
+      [[ $cluster == https://?* && -n $NAMESPACE && -n $target_output && -z $extra ]] \
+        || die 'Use target|https://cluster:port|namespace|output-path.'
+      TARGET_CONTEXT=$cluster # A dry run identifies targets without logging in.
+      if [[ $dry != --dry-run ]]; then
+        printf 'Logging in to %s: %s\n' "$TARGET" "$cluster" >&2
+        oc login "$cluster"
+        TARGET_CONTEXT=$(oc config current-context)
+        [[ -n $TARGET_CONTEXT ]] || die "No login context returned for $TARGET."
+      fi
+      resolved_targets+=("$TARGET|$TARGET_CONTEXT|$NAMESPACE|$target_output")
+    done
   fi
   [[ ${#APPLICATIONS[@]} -gt 0 && ${#SECRETS[@]} -gt 0 ]] || die 'The batch is empty.'
   [[ $PUSH == true || $PUSH == false ]] || die 'PUSH must be true or false.'
@@ -204,10 +220,9 @@ main() {
     repo_ids+=("$repo_id")
     repositories+=("$CHECKOUT"); applications+=("$application"); branches+=("$branch")
     seen_paths='|'
-    for target_definition in "${TARGETS[@]}"; do
+    for target_definition in "${resolved_targets[@]}"; do
       IFS='|' read -r TARGET TARGET_CONTEXT NAMESPACE target_output extra <<< "$target_definition"
       valid_namespace "$TARGET" || die 'Invalid target name.'
-      [[ -n $TARGET_CONTEXT && -n $target_output && -z $extra ]] || die 'Use target|login-context|namespace|output-path; capture each context after oc login.'
       NAMESPACE=${NAMESPACE//\{application\}/$application}
       valid_namespace "$NAMESPACE" || die "Invalid namespace for $TARGET."
       if [[ $dry != --dry-run ]]; then target_oc whoami >/dev/null; fi

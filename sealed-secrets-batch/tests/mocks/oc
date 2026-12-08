@@ -3,6 +3,22 @@ set -euo pipefail
 source_context=${SOURCE_CONTEXT:-source-context}
 target_context=${MOCK_TARGET_CONTEXT:-target-context}
 source_ns=${MOCK_SOURCE_NAMESPACE:-source-ns}
+if [[ $1 == login ]]; then
+  [[ $# == 2 && ${MOCK_MULTI_TARGETS:-false} == true ]]
+  case "$2" in
+    https://api.ota.example.test:6443) context=ota-context ;;
+    https://api.prd.example.test:6443) context=prd-context ;;
+    *) exit 1 ;;
+  esac
+  printf 'login %s\n' "$context" >> "$MOCK_LOG"
+  [[ ${MOCK_LOGIN_FAIL:-} != "$context" ]] || exit 1
+  printf '%s' "$context" > "$MOCK_LOG.context"
+  printf 'Logged in successfully\n'
+  exit 0
+fi
+if [[ ${MOCK_MULTI_TARGETS:-false} == true && -f $MOCK_LOG.context ]]; then
+  target_context=$(cat "$MOCK_LOG.context")
+fi
 if [[ "$*" == 'config current-context' ]]; then [[ ${MOCK_NO_CURRENT:-false} == false ]]; printf '%s\n' "$target_context"; exit 0; fi
 [[ $1 == --context=* ]]
 context=${1#*=}
