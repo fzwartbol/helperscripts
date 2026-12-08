@@ -1,21 +1,22 @@
 # Sealed Secrets batch
 
-One Bash script to create or replace Bitnami Sealed Secrets (OTA cluster-wide, PRD namespace-wide) and commit the batch to Git repositories, one application per repository. Works with a GitHub or Bitbucket remote. Secret layouts are ordinary `.template` text files.
+One Bash script to create or replace Bitnami Sealed Secrets (OTA cluster-wide, PRD namespace-wide) and commit the batch to Git repositories, one application per repository. Works with a GitHub or Bitbucket remote. The default config creates Harbor robot pull secrets. Secret layouts are ordinary `.template` text files.
 
 ## Quick start
 
 Requires Bash 3.2+, `oc`, `kubeseal`, Git and standard shell utilities. Use Terminal on macOS or Git Bash on Windows. The target cluster must already have Bitnami Sealed Secrets installed.
 
 1. Make sure Git can authenticate to your repositories using SSH or your HTTPS credential helper, and that your Git author name/email are configured.
-2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `KEY_NAME`, `SECRETS`, and the namespaces/output paths in `TARGETS`. Relative paths are resolved from the config's directory.
-3. Supply your value once and run the script. It runs `oc login` for OTA and PRD, using the cluster URLs in the config:
+2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `HARBOR_REGISTRY`, a private `HARBOR_TEST_IMAGE`, and the cluster URLs/namespaces/output paths in `TARGETS`. Relative paths are resolved from the config's directory.
+3. Supply the Harbor robot account name and token once and run the script. It runs `oc login` for OTA and PRD, using the cluster URLs in the config:
 
 ```bash
-read -rs -p 'Secret value: ' SECRET_VALUE; printf '\n'
-export SECRET_VALUE
+read -r -p 'Robot account name: ' HARBOR_USERNAME
+read -rs -p 'Robot token: ' HARBOR_TOKEN; printf '\n'
+export HARBOR_USERNAME HARBOR_TOKEN
 bash reseal-secret.sh local.conf --dry-run
 bash reseal-secret.sh local.conf
-unset SECRET_VALUE
+unset HARBOR_USERNAME HARBOR_TOKEN
 ```
 
 The dry run lists destinations without logging in, cloning repositories, or reading/sealing secrets. A normal run seals each entry separately for every target cluster/namespace and validates all results before copying encrypted files into each application's checkout, creating one commit per changed repository, and pushing each current branch to its own `origin`. Set `PUSH=false` for a local commit only. Git URLs are cloned automatically into temporary directories, using the remote default branch unless you specify a branch. Successful pushes clean up the clones. With `PUSH=false`, or if a commit/push fails, the script prints the retained clone directory so you can inspect or push the work. Secret/auth temporary files are cleaned up separately. Pushes across repositories are sequential, not atomic: a later push can fail after earlier ones succeed; the error identifies the repository to resolve.
@@ -37,20 +38,32 @@ TARGETS=(
 )
 ```
 
-For `app-one-secret`, this creates:
+For the default `app-one-harbor-pull` Secret, this creates:
 
 | File | Secret name | Manifest namespace | Scope / cluster |
 | --- | --- | --- | --- |
-| `secrets/app-one-secret_ota.yaml` | `app-one-secret` | Current OTA project | Cluster-wide / OTA |
-| `secrets/app-one-secret_prd.yaml` | `app-one-secret` | `my-team-prd` | Namespace-wide / PRD |
+| `secrets/app-one-harbor-pull_ota.yaml` | `app-one-harbor-pull` | Current OTA project | Cluster-wide / OTA |
+| `secrets/app-one-harbor-pull_prd.yaml` | `app-one-harbor-pull` | `my-team-prd` | Namespace-wide / PRD |
 
 Both files contain the same supplied key/value, encrypted separately using each cluster's controller. The `ota` target uses `--scope=cluster-wide`; `prd` uses `--scope=namespace-wide`. Both files go into one commit per app repository. If either target cannot seal or validate, no generated files are committed or pushed for any app. Configure deployments to select only the file for their environment.
 
-The script calls `oc login` once per configured target and captures the resulting context internally. Complete the normal `oc` authentication prompts if needed; credentials are not stored in this config. Each seal/validation uses the captured context, so logging in to PRD does not redirect OTA output to PRD. No OTA/PRD context exports are needed. This script uses the namespace in `TARGETS`; it does not change your current `oc project`. The namespace may contain `{application}`, for example `{application}-ota`.
+The script calls `oc login` once per configured target and captures the resulting context internally. Complete the normal `oc` authentication prompts if needed; credentials are not stored in this config. Each seal/validation uses the captured context, so logging in to PRD does not redirect OTA output to PRD. No OTA/PRD context exports are needed. PRD uses its configured namespace, which may contain `{application}`. OTA uses its current project only as manifest metadata; its encryption is cluster-wide. Change that manifest namespace in your deployment overlay when deploying elsewhere on OTA. You can optionally specify an OTA metadata namespace explicitly, such as `ota|https://api.ota.example.com:6443|ota|secrets/{secret}_ota.yaml`.
 
 To process just one environment, keep only its entry in `TARGETS`. For the earlier current-project workflow, set `TARGETS=()` and `OUTPUT_PATH='overlays/{namespace}/secrets/{secret}.yaml'`, then use `oc login` and `oc project` before running.
 
 ## Two modes
+
+For Harbor, the default entry is:
+
+```bash
+SECRETS=(
+  'override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH'
+)
+```
+
+The script builds `HARBOR_AUTH` from your robot name and token using the external auth template. Change `override` to `existing` to copy a source pull Secret instead. The Harbor key stays `.dockerconfigjson`; `KEY_NAME` applies only to generic key/value secrets.
+
+For an optional generic Secret, use:
 
 ```bash
 APPLICATIONS=(
@@ -88,7 +101,7 @@ The source Secret uses the configured name. Only mapped data keys are copied; so
 
 ## Harbor robot pull secret
 
-Enable the Harbor entry in the config, set the registry hostname and a private test image for each application, then supply the robot account name and token:
+The Harbor entry is enabled by default. Set the registry hostname and a private test image for each application, then supply the robot account name and token:
 
 ```bash
 read -r -p 'Robot account name: ' HARBOR_USERNAME
