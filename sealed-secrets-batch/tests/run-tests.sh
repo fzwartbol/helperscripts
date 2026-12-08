@@ -283,7 +283,11 @@ before_a=$(git --git-dir="$TEST_DIR/targets-a.git" rev-list --count main)
 before_b=$(git --git-dir="$TEST_DIR/targets-b.git" rev-list --count main)
 run || fail 'OTA/PRD batch'
 [[ $(grep -c '^login ' "$MOCK_LOG") == $((logins_before + 2)) ]] || fail 'Expected one login per cluster, not per app'
-[[ $(cat "$MOCK_LOG.context") == prd-context ]] || fail 'Login did not finish on PRD'
+[[ $(cat "$MOCK_LOG.context") == prd-context/app-b-prd ]] || fail 'Login did not finish on PRD'
+for app in a b; do
+  grep "^project prd-context/app-$app-prd$" "$MOCK_LOG" >/dev/null || fail 'App project not selected'
+  grep "^token-context prd-context/app-$app-prd$" "$MOCK_LOG" >/dev/null || fail 'Selected context not used for sealing'
+done
 # OTA must still be sealed correctly even though PRD is now the current context.
 [[ $(git --git-dir="$TEST_DIR/targets-a.git" rev-list --count main) == $((before_a + 1)) ]] || fail 'Expected one commit for both app A targets'
 [[ $(git --git-dir="$TEST_DIR/targets-b.git" rev-list --count main) == $((before_b + 1)) ]] || fail 'Expected one commit for both app B targets'
@@ -313,6 +317,11 @@ printf '\nENVIRONMENTS=("prd|https://api.prd.example.test:6443||secrets/{secret}
 expect_failure
 grep 'Use environment|https://cluster:port' "$TEST_DIR/run.log" >/dev/null || fail 'Missing PRD namespace not rejected'
 cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
+# A failed project switch must stop before publishing.
+export MOCK_PROJECT_FAIL=app-a-prd
+expect_failure
+unset MOCK_PROJECT_FAIL
+grep 'Cannot select project app-a-prd on prd' "$TEST_DIR/run.log" >/dev/null || fail 'Project selection failure not diagnosed'
 # A missing login or failed PRD validation must publish neither target.
 export MOCK_LOGIN_FAIL=prd-context
 expect_failure
@@ -359,6 +368,9 @@ unset SOURCE_CONTEXT
 export MOCK_SOURCE_CONTEXT=ota-context MOCK_SOURCE_NAMESPACE=old-ota-namespace
 before_logins=$(grep -c '^login ' "$MOCK_LOG")
 run || fail 'Integrated Harbor copy to new namespace'
+grep '^project ota-context/old-ota-namespace$' "$MOCK_LOG" >/dev/null || fail 'OTA source project not selected'
+grep '^project prd-context/new-prd-namespace$' "$MOCK_LOG" >/dev/null || fail 'PRD project not selected'
+[[ $(cat "$MOCK_LOG.context") == prd-context/new-prd-namespace ]] || fail 'Fixed project not active after login' 
 [[ $(grep -c '^login ' "$MOCK_LOG") == $((before_logins + 2)) ]] || fail 'Copy required an extra login'
 for app in a b; do
   sealed=$(git --git-dir="$TEST_DIR/copy-$app.git" show "main:copy-case/app-$app-harbor-pull_prd.yaml")
