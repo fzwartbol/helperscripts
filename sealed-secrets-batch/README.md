@@ -27,6 +27,17 @@ HTTPS and SSH Git URLs are supported. Keep tokens out of URLs; use your normal G
 
 Existing local paths still work (`app-name|../checkout`), using the checkout's current branch. Local checkouts must be clean; when pushing, the branch must exist on origin and have no unpushed commits.
 
+## Finding oc
+
+The script prints `Using oc: /absolute/path/to/oc` and uses that exact executable for every call. It looks for `oc`, then `oc.exe`, on Bash's PATH. If necessary, set its location in the config:
+
+```bash
+OC_BIN='/c/Tools/OpenShift/oc.exe' # Windows Git Bash example
+# OC_BIN='/opt/homebrew/bin/oc'  # macOS example
+```
+
+Use your actual executable path. Quote paths containing spaces. Relative paths are resolved from the config directory. Shell aliases are not used; point to the executable itself.
+
 ## OTA and PRD from the same value
 
 ```bash

@@ -21,8 +21,8 @@ valid_name() {
   IFS=. read -r -a labels <<< "$1"
   for label in "${labels[@]}"; do valid_namespace "$label" || return 1; done
 }
-source_oc() { oc --context="$SOURCE_CONTEXT" "$@"; }
-target_oc() { oc --context="$TARGET_CONTEXT" "$@"; }
+source_oc() { "$OC_BIN" --context="$SOURCE_CONTEXT" "$@"; }
+target_oc() { "$OC_BIN" --context="$TARGET_CONTEXT" "$@"; }
 seal() {
   local -a options=(--context="$TARGET_CONTEXT" --namespace="$NAMESPACE")
   if [[ -n ${CONTROLLER_NAME:-} ]]; then options+=(--controller-name="$CONTROLLER_NAME"); fi
@@ -143,10 +143,18 @@ main() {
   source "./$(basename -- "$config")" # Trusted Bash config.
   set +x
   set -euo pipefail
-  need oc kubeseal git base64 tr
+  OC_BIN=${OC_BIN:-$(type -P oc || type -P oc.exe || true)}
+  [[ -n $OC_BIN ]] || die 'oc location: not found in Bash PATH. Set OC_BIN to its executable path in your config.'
+  if [[ $OC_BIN != */* ]]; then
+    OC_BIN=$(type -P "$OC_BIN") || die 'Cannot resolve OC_BIN. Set it to the full executable path.'
+  fi
+  [[ -f $OC_BIN && -x $OC_BIN ]] || die "oc location is not an executable file: $OC_BIN"
+  OC_BIN="$(cd -- "$(dirname -- "$OC_BIN")" && pwd -P)/$(basename -- "$OC_BIN")"
+  printf 'Using oc: %s\n' "$OC_BIN" >&2
+  need kubeseal git base64 tr
   # Without TARGETS, keep the single currently selected cluster/project workflow.
   if [[ -z ${TARGETS[*]:-} ]]; then
-    TARGET_CONTEXT=$(oc config current-context)
+    TARGET_CONTEXT=$("$OC_BIN" config current-context)
     NAMESPACE=$(target_oc project -q)
     valid_namespace "$NAMESPACE" || die 'Run oc project NAMESPACE first.'
     resolved_targets=("current|$TARGET_CONTEXT|$NAMESPACE|$OUTPUT_PATH")
@@ -164,8 +172,8 @@ main() {
       TARGET_CONTEXT=$cluster # A dry run identifies targets without logging in.
       if [[ $dry != --dry-run ]]; then
         printf 'Logging in to %s: %s\n' "$TARGET" "$cluster" >&2
-        oc login "$cluster"
-        TARGET_CONTEXT=$(oc config current-context)
+        "$OC_BIN" login "$cluster"
+        TARGET_CONTEXT=$("$OC_BIN" config current-context)
         [[ -n $TARGET_CONTEXT ]] || die "No login context returned for $TARGET."
       fi
       if [[ $TARGET == ota && -z $NAMESPACE ]]; then

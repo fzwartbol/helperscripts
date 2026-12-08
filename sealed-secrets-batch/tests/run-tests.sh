@@ -55,6 +55,26 @@ if git -C "$TEST_DIR/checkout" grep -E 'test-only-|oldscope|robot\$' HEAD -- ove
 [[ ! -e $TEST_DIR/checkout/overlays/test-ns/secrets/app-b-secret.yaml ]] || fail 'App B leaked into app A repo'
 [[ ! -e $TEST_DIR/checkout-b/overlays/test-ns/secrets/app-a-secret.yaml ]] || fail 'App A leaked into app B repo'
 printf 'PASS: existing/override modes, robot authentication, manifest check, and one pushed commit per repository.\n'
+# Resolve and print the executable; explicit paths must bypass a broken PATH copy.
+grep -F "Using oc: $TEST_DIR/bin/oc" "$TEST_DIR/run.log" >/dev/null || fail 'Resolved oc path not printed'
+mkdir "$TEST_DIR/oc tools"
+mv "$TEST_DIR/bin/oc" "$TEST_DIR/oc tools/oc.exe"
+printf '#!/usr/bin/env bash\nexit 99\n' > "$TEST_DIR/bin/oc"
+chmod +x "$TEST_DIR/bin/oc"
+printf "\nOC_BIN='./oc tools/oc.exe'\n" >> "$TEST_DIR/config.conf"
+run || fail 'Explicit oc executable path with spaces'
+grep -F "Using oc: $TEST_DIR/oc tools/oc.exe" "$TEST_DIR/run.log" >/dev/null || fail 'Explicit oc path not printed'
+printf "\nOC_BIN='./missing-oc'\n" >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'oc location is not an executable file' "$TEST_DIR/run.log" >/dev/null || fail 'Invalid oc override not diagnosed'
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+rm "$TEST_DIR/bin/oc"
+mv "$TEST_DIR/oc tools/oc.exe" "$TEST_DIR/bin/oc.exe"
+run || fail 'oc.exe fallback'
+grep -F "Using oc: $TEST_DIR/bin/oc.exe" "$TEST_DIR/run.log" >/dev/null || fail 'oc.exe fallback path not printed'
+mv "$TEST_DIR/bin/oc.exe" "$TEST_DIR/bin/oc"
+printf 'PASS: printed absolute oc path, direct invocation, path with spaces, invalid override, and oc.exe fallback.\n'
+
 export MOCK_NO_PROJECT=target
 expect_failure
 unset MOCK_NO_PROJECT
