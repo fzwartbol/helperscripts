@@ -2,12 +2,14 @@
 
 One Bash script to create or replace Bitnami Sealed Secrets (OTA cluster-wide, PRD namespace-wide) and commit the batch to Git repositories, one application per repository. Works with a GitHub or Bitbucket remote. The default config creates Harbor robot pull secrets. Secret layouts are ordinary `.template` text files.
 
+`ENVIRONMENTS` defines the clusters: in `copy` mode OTA is the source and PRD is the destination; in `override` mode both receive generated files. If you have an older config, rename `TARGETS` to `ENVIRONMENTS`.
+
 ## Quick start
 
 Requires Bash 3.2+, `oc`, `curl` (7.55+), Git and standard shell utilities. No local `kubeseal` is needed. Use Terminal on macOS or Git Bash on Windows. Each target must already have Bitnami Sealed Secrets and Bakito Sealed Secrets Web (API checked against v3.3.2), with a route accepting its OpenShift bearer token.
 
 1. Make sure Git can authenticate to your repositories using SSH or your HTTPS credential helper, and that your Git author name/email are configured.
-2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `HARBOR_REGISTRY`, a private `HARBOR_TEST_IMAGE`, and the cluster URLs/namespaces/output paths in `TARGETS`. Relative paths are resolved from the config's directory.
+2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `HARBOR_REGISTRY`, a private `HARBOR_TEST_IMAGE`, and the cluster URLs/namespaces/output paths in `ENVIRONMENTS`. Relative paths are resolved from the config's directory.
 3. Supply the Harbor robot account name and token once and run the script. It runs `oc login --web` for OTA and PRD, using the cluster URLs in the config:
 
 ```bash
@@ -41,9 +43,9 @@ Use your actual executable path. Quote paths containing spaces. Relative paths a
 ## OTA and PRD from the same value
 
 ```bash
-# OTA: target | cluster API URL | filename
-# PRD: target | cluster API URL | namespace | filename
-TARGETS=(
+# OTA: environment | cluster API URL | filename
+# PRD: environment | cluster API URL | namespace | filename
+ENVIRONMENTS=(
   'ota|https://api.ota.example.com:6443|secrets/{secret}_ota.yaml'
   'prd|https://api.prd.example.com:6443|my-team-prd|secrets/{secret}_prd.yaml'
 )
@@ -58,9 +60,9 @@ For the default `app-one-harbor-pull` Secret, this creates:
 
 Both files contain the same supplied key/value, encrypted separately using each cluster's controller. The templates request cluster-wide scope for `ota` and namespace-wide scope for `prd` using the matching Bitnami annotation. Both files go into one commit per app repository. If either target cannot seal or validate, no generated files are committed or pushed for any app. Configure deployments to select only the file for their environment.
 
-The script calls `oc login --web` once per configured target and captures the resulting context internally. Complete the SSO login in your browser when prompted; credentials are not stored in this config. Each seal/validation uses the captured context, so logging in to PRD does not redirect OTA output to PRD. No OTA/PRD context exports are needed. PRD uses its configured namespace, which may contain `{application}`. OTA uses its current project only as manifest metadata; its encryption is cluster-wide. Change that manifest namespace in your deployment overlay when deploying elsewhere on OTA. You can optionally specify an OTA metadata namespace explicitly, such as `ota|https://api.ota.example.com:6443|ota|secrets/{secret}_ota.yaml`.
+The script calls `oc login --web` once per configured environment and captures the resulting context internally. Complete the SSO login in your browser when prompted; credentials are not stored in this config. Each seal/validation uses the captured context, so logging in to PRD does not redirect OTA output to PRD. No OTA/PRD context exports are needed. PRD uses its configured namespace, which may contain `{application}`. OTA uses its current project only as manifest metadata; its encryption is cluster-wide. Change that manifest namespace in your deployment overlay when deploying elsewhere on OTA. You can optionally specify an OTA metadata namespace explicitly, such as `ota|https://api.ota.example.com:6443|ota|secrets/{secret}_ota.yaml`.
 
-To process just one environment, keep only its entry in `TARGETS`. For the earlier current-project workflow, set `TARGETS=()`, `OUTPUT_PATH='overlays/{namespace}/secrets/{secret}.yaml'`, and `SEALED_SECRETS_WEB_URL` to that cluster's web GUI URL, then use `oc login --web` and `oc project` before running.
+To process just one environment, keep only its entry in `ENVIRONMENTS`. For the earlier current-project workflow, set `ENVIRONMENTS=()`, `OUTPUT_PATH='overlays/{namespace}/secrets/{secret}.yaml'`, and `SEALED_SECRETS_WEB_URL` to that cluster's web GUI URL, then use `oc login --web` and `oc project` before running.
 
 ## Two modes
 
@@ -88,7 +90,7 @@ SECRETS=(
 ```
 
 - `override`: use supplied values only to create or replace the complete generated Secret.
-- `copy`: read the live Secret from the configured OTA namespace and reseal it for PRD/other targets. OTA is the source only.
+- `copy`: read the live Secret from the configured OTA namespace and reseal it for PRD/other environments. OTA is the source only.
 
 Each application gets every listed Secret. Add more entries to `SECRETS` for more secret types. The generic `sealed-secret.template` uses `{{SECRET_KEY}}` for the configured key name and `{{SECRET_VALUE_BASE64}}` for its value. In `copy` mode the configured key is also the key read from the source Secret. Values are base64 encoded safely, rather than interpolated as YAML strings. For multiple keys, use a custom text template with those keys and value placeholders, and space-separated mappings such as `username=USERNAME token=TOKEN` (filling `{{USERNAME_BASE64}}` and `{{TOKEN_BASE64}}`).
 
@@ -96,10 +98,10 @@ Names and paths support `{application}`, `{namespace}`, `{secret}` and `{target}
 
 ## Copy Harbor from OTA to a new PRD namespace
 
-Use the existing `copy` mode and target settings:
+Use the existing `copy` mode and environment settings:
 
 ```bash
-TARGETS=(
+ENVIRONMENTS=(
   'ota|https://api.ota.example.com:6443|old-ota-namespace|secrets/{secret}_ota.yaml'
   'prd|https://api.prd.example.com:6443|new-prd-namespace|secrets/{secret}_prd.yaml'
 )
@@ -112,9 +114,9 @@ Run the config normally. Both browser logins are automatic. In `copy` mode, OTA 
 
 If the OTA namespace is omitted, its current project after login is used. Both source and destination namespaces may contain `{application}`. You need permission to read the source Secret. Copying ciphertext directly between clusters would not work, so the script reads the source values and encrypts them again. Source annotations and other metadata are not inherited.
 
-`override` continues to generate files for every configured target using the supplied values. A batch can include both modes: only its copy entries skip OTA output. Files already in the repository are not deleted.
+`override` continues to generate files for every configured environment using the supplied values. A batch can include both modes: only its copy entries skip OTA output. Files already in the repository are not deleted.
 
-For configurations without an OTA target, advanced usage can still supply `SOURCE_CONTEXT` and optionally `SOURCE_NAMESPACE`. Do not change kubeconfig contexts while a batch runs.
+For configurations without an OTA environment, advanced usage can still supply `SOURCE_CONTEXT` and optionally `SOURCE_NAMESPACE`. Do not change kubeconfig contexts while a batch runs.
 
 ## Harbor robot pull secret
 
@@ -171,6 +173,6 @@ API reference: [Bakito v3.3.2](https://github.com/bakito/sealed-secrets-web/tree
 bash tests/run-tests.sh
 ```
 
-Offline tests use mock `oc`/`curl` commands and real temporary Git repositories. They cover bearer authentication, per-cluster web routes, rejected HTTP/SSO responses, validation and output checks, OTA cluster-wide and PRD namespace-wide annotations, optional OTA manifest namespaces, automatic target login, one login per cluster across multiple apps, underscore output names, shared input values, per-target namespaces and cluster selection, validation failures across targets, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/web API/Harbor integration and execution on macOS/Windows have not been verified here.
+Offline tests use mock `oc`/`curl` commands and real temporary Git repositories. They cover bearer authentication, per-cluster web routes, rejected HTTP/SSO responses, validation and output checks, OTA cluster-wide and PRD namespace-wide annotations, optional OTA manifest namespaces, automatic environment login, one login per cluster across multiple apps, underscore output names, shared input values, per-environment namespaces and cluster selection, validation failures across environments, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/web API/Harbor integration and execution on macOS/Windows have not been verified here.
 
 Keep real secret values out of Git and do not run the script with shell tracing enabled. Encryption is randomized, so resealing unchanged values can still produce a new commit.

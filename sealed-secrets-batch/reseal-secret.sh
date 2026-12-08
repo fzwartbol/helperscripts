@@ -74,7 +74,7 @@ render_template() {
   content=${content//\{\{APPLICATION\}\}/$application}
   content=${content//\{\{SCOPE\}\}/$SCOPE}
   if [[ $mode == copy ]]; then
-    : "${SOURCE_CONTEXT:?copy requires an ota target (or an explicit SOURCE_CONTEXT).}"
+    : "${SOURCE_CONTEXT:?copy requires an ota environment (or an explicit SOURCE_CONTEXT).}"
     source_namespace=${SOURCE_NAMESPACE:-$(source_oc project -q)}
     source_namespace=${source_namespace//\{application\}/$application}
     valid_namespace "$source_namespace" || die 'Invalid source namespace.'
@@ -169,12 +169,12 @@ check_output() {
   [[ ! -e $current || -f $current ]] || die "Output is not a regular file: $relative"
 }
 main() {
-  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id target_definition target_output identity cluster web_url
+  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id environment_definition environment_output identity cluster web_url
   local ota_context='' ota_namespace='' has_destination=false
   local seen_names='|' seen_paths='|' seen_apps='|'
-  local -a paths=() repositories=() applications=() branches=() repo_ids=() clone_options=() resolved_targets=()
+  local -a paths=() repositories=() applications=() branches=() repo_ids=() clone_options=() resolved_environments=()
   cd -- "$(dirname -- "$config")"
-  TARGETS=()
+  ENVIRONMENTS=()
   source "./$(basename -- "$config")" # Trusted Bash config.
   set +x
   set -euo pipefail
@@ -186,25 +186,28 @@ main() {
   [[ -f $OC_BIN && -x $OC_BIN ]] || die "oc location is not an executable file: $OC_BIN"
   OC_BIN="$(cd -- "$(dirname -- "$OC_BIN")" && pwd -P)/$(basename -- "$OC_BIN")"
   printf 'Using oc: %s\n' "$OC_BIN" >&2
+  if declare -p TARGETS >/dev/null 2>&1; then
+    die 'Rename TARGETS to ENVIRONMENTS in your config.'
+  fi
   need curl git base64 tr
-  # Without TARGETS, keep the single currently selected cluster/project workflow.
-  if [[ -z ${TARGETS[*]:-} ]]; then
+  # Without ENVIRONMENTS, keep the single currently selected cluster/project workflow.
+  if [[ -z ${ENVIRONMENTS[*]:-} ]]; then
     TARGET_CONTEXT=$("$OC_BIN" config current-context)
     NAMESPACE=$(target_oc project -q)
     valid_namespace "$NAMESPACE" || die 'Run oc project NAMESPACE first.'
     : "${SEALED_SECRETS_WEB_URL:?Set SEALED_SECRETS_WEB_URL for the current-project workflow.}"
-    resolved_targets=("current|$TARGET_CONTEXT|$NAMESPACE|$OUTPUT_PATH|$SEALED_SECRETS_WEB_URL")
+    resolved_environments=("current|$TARGET_CONTEXT|$NAMESPACE|$OUTPUT_PATH|$SEALED_SECRETS_WEB_URL")
   else
-    # Log in once per target, before processing apps; retain the resulting contexts.
-    for target_definition in "${TARGETS[@]}"; do
-      IFS='|' read -r TARGET cluster NAMESPACE target_output extra <<< "$target_definition"
-      valid_namespace "$TARGET" || die 'Invalid target name.'
-      # OTA accepts target|cluster|output: its namespace does not bind encryption.
-      if [[ $TARGET == ota && -z $target_output && -z $extra ]]; then
-        target_output=$NAMESPACE; NAMESPACE=''
+    # Log in once per environment, before processing apps; retain the resulting contexts.
+    for environment_definition in "${ENVIRONMENTS[@]}"; do
+      IFS='|' read -r TARGET cluster NAMESPACE environment_output extra <<< "$environment_definition"
+      valid_namespace "$TARGET" || die 'Invalid environment name.'
+      # OTA accepts environment|cluster|output: its namespace does not bind encryption.
+      if [[ $TARGET == ota && -z $environment_output && -z $extra ]]; then
+        environment_output=$NAMESPACE; NAMESPACE=''
       fi
-      [[ $cluster == https://?* && ( $TARGET == ota || -n $NAMESPACE ) && -n $target_output && -z $extra ]] \
-        || die 'Use target|https://cluster:port|namespace|output-path (OTA may omit namespace).'
+      [[ $cluster == https://?* && ( $TARGET == ota || -n $NAMESPACE ) && -n $environment_output && -z $extra ]] \
+        || die 'Use environment|https://cluster:port|namespace|output-path (OTA may omit namespace).'
       case "$TARGET" in
         ota) web_url=${OTA_WEB_URL:-} ;;
         prd) web_url=${PRD_WEB_URL:-} ;;
@@ -215,7 +218,7 @@ main() {
         web_url=${cluster#https://api.}; web_url=${web_url%%:*}; web_url=${web_url%/}
         web_url="https://sealedsecrets.apps.$web_url"
       fi
-      TARGET_CONTEXT=$cluster # A dry run identifies targets without logging in.
+      TARGET_CONTEXT=$cluster # A dry run identifies environments without logging in.
       if [[ $dry != --dry-run ]]; then
         printf 'Logging in to %s: %s\n' "$TARGET" "$cluster" >&2
         "$OC_BIN" login "$cluster" --web
@@ -225,23 +228,23 @@ main() {
       if [[ $TARGET == ota && -z $NAMESPACE ]]; then
         NAMESPACE=ota # Dry-run placeholder; the real run uses the OTA login's project.
         if [[ $dry != --dry-run ]]; then NAMESPACE=$(target_oc project -q); fi
-        valid_namespace "$NAMESPACE" || die 'OTA has no selected project. Add a manifest namespace to its target entry.'
+        valid_namespace "$NAMESPACE" || die 'OTA has no selected project. Add a manifest namespace to its environment entry.'
       fi
       if [[ $TARGET == ota ]]; then
         ota_context=$TARGET_CONTEXT; ota_namespace=$NAMESPACE
       else
         has_destination=true
       fi
-      resolved_targets+=("$TARGET|$TARGET_CONTEXT|$NAMESPACE|$target_output|$web_url")
+      resolved_environments+=("$TARGET|$TARGET_CONTEXT|$NAMESPACE|$environment_output|$web_url")
     done
   fi
-  # In copy mode the configured OTA target is the source; other targets receive it.
+  # In copy mode the configured OTA environment is the source; other environments receive it.
   if [[ -n $ota_context ]]; then
     SOURCE_CONTEXT=$ota_context
     SOURCE_NAMESPACE=$ota_namespace
     for definition in "${SECRETS[@]}"; do
       if [[ ${definition%%|*} == copy && $has_destination == false ]]; then
-        die 'copy needs a destination target besides ota.'
+        die 'copy needs a destination environment besides ota.'
       fi
     done
   fi
@@ -298,9 +301,9 @@ main() {
     repo_ids+=("$repo_id")
     repositories+=("$CHECKOUT"); applications+=("$application"); branches+=("$branch")
     seen_paths='|'
-    for target_definition in "${resolved_targets[@]}"; do
-      IFS='|' read -r TARGET TARGET_CONTEXT NAMESPACE target_output WEB_URL extra <<< "$target_definition"
-      valid_namespace "$TARGET" || die 'Invalid target name.'
+    for environment_definition in "${resolved_environments[@]}"; do
+      IFS='|' read -r TARGET TARGET_CONTEXT NAMESPACE environment_output WEB_URL extra <<< "$environment_definition"
+      valid_namespace "$TARGET" || die 'Invalid environment name.'
       WEB_URL=${WEB_URL%/}
       [[ $WEB_URL == https://?* && $WEB_URL != *'@'* && $WEB_URL != *'?'* && $WEB_URL != *'#'* && -z $extra ]] || die 'Use an HTTPS web GUI base URL without credentials or query parameters.'
       SCOPE=namespace-wide
@@ -311,11 +314,11 @@ main() {
       for definition in "${SECRETS[@]}"; do
         IFS='|' read -r mode name template bindings extra <<< "$definition"
         [[ -z $extra && -n $template && -n $bindings ]] || die 'Use mode|name|template|key=VARIABLE mappings.'
-        # OTA is read-only for copy entries. Override entries still generate all targets.
+        # OTA is read-only for copy entries. Override entries still generate all environments.
         if [[ $mode == copy && $TARGET == ota ]]; then continue; fi
         name=$(expand "$name" "$application")
         template=$(expand "$template" "$application" "$name")
-        relative=$(expand "$target_output" "$application" "$name")
+        relative=$(expand "$environment_output" "$application" "$name")
         valid_name "$name" || die "Invalid Secret name: $name"
         check_output "$relative"
         case "$mode" in copy|override) ;; *) die "Use copy or override: $mode" ;; esac
