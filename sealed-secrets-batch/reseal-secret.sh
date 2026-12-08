@@ -10,6 +10,7 @@ expand() {
   value=${value//\{application\}/$application}
   value=${value//\{namespace\}/$NAMESPACE}
   value=${value//\{secret\}/$secret}
+  value=${value//\{target\}/${TARGET:-}}
   printf '%s' "$value"
 }
 valid_namespace() { [[ ${#1} -le 63 && $1 =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; }
@@ -134,21 +135,25 @@ check_output() {
   [[ ! -e $current || -f $current ]] || die "Output is not a regular file: $relative"
 }
 main() {
-  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id
+  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id target_definition target_output identity
   local seen_names='|' seen_paths='|' seen_apps='|'
   local -a paths=() repositories=() applications=() branches=() repo_ids=() clone_options=()
   cd -- "$(dirname -- "$config")"
+  TARGETS=()
   source "./$(basename -- "$config")" # Trusted Bash config.
   set +x
   set -euo pipefail
   need oc kubeseal git base64 tr
-  TARGET_CONTEXT=$(oc config current-context)
-  NAMESPACE=$(target_oc project -q)
-  valid_namespace "$NAMESPACE" || die 'Run oc project NAMESPACE first.'
+  # Without TARGETS, keep the single currently selected cluster/project workflow.
+  if [[ -z ${TARGETS[*]:-} ]]; then
+    TARGET_CONTEXT=$(oc config current-context)
+    NAMESPACE=$(target_oc project -q)
+    valid_namespace "$NAMESPACE" || die 'Run oc project NAMESPACE first.'
+    TARGETS=("current|$TARGET_CONTEXT|$NAMESPACE|$OUTPUT_PATH")
+  fi
   [[ ${#APPLICATIONS[@]} -gt 0 && ${#SECRETS[@]} -gt 0 ]] || die 'The batch is empty.'
   [[ $PUSH == true || $PUSH == false ]] || die 'PUSH must be true or false.'
   if [[ $dry != --dry-run ]]; then
-    target_oc whoami >/dev/null
     umask 077
     WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/reseal-secrets.XXXXXXXX")
     DECODE_FLAG=--decode
@@ -199,25 +204,34 @@ main() {
     repo_ids+=("$repo_id")
     repositories+=("$CHECKOUT"); applications+=("$application"); branches+=("$branch")
     seen_paths='|'
-    for definition in "${SECRETS[@]}"; do
-      IFS='|' read -r mode name template bindings extra <<< "$definition"
-      [[ -z $extra && -n $template && -n $bindings ]] || die 'Use mode|name|template|key=VARIABLE mappings.'
-      name=$(expand "$name" "$application")
-      template=$(expand "$template" "$application" "$name")
-      relative=$(expand "$OUTPUT_PATH" "$application" "$name")
-      valid_name "$name" || die "Invalid Secret name: $name"
-      check_output "$relative"
-      case "$mode" in existing|override) ;; *) die "Use existing or override: $mode" ;; esac
-      [[ $seen_names != *"|$name|"* && $seen_paths != *"|$relative|"* ]] || die 'Duplicate Secret name or output path.'
-      seen_names="$seen_names$name|"; seen_paths="$seen_paths$relative|"
-      paths+=("$application/$relative")
-      printf '[%s] %s/%s -> %s\n' "$mode" "$NAMESPACE" "$name" "$relative" >&2
-      [[ $dry != --dry-run ]] || continue
-      mkdir -p -- "$WORK_DIR/output/$application/$(dirname -- "$relative")"
-      render_template "$mode" "$name" "$application" "$template" "$bindings" \
-        | seal_input "$name" "$application" > "$WORK_DIR/output/$application/$relative"
-      [[ -s $WORK_DIR/output/$application/$relative ]] || die 'kubeseal returned empty output.'
-      seal --validate < "$WORK_DIR/output/$application/$relative" > /dev/null
+    for target_definition in "${TARGETS[@]}"; do
+      IFS='|' read -r TARGET TARGET_CONTEXT NAMESPACE target_output extra <<< "$target_definition"
+      valid_namespace "$TARGET" || die 'Invalid target name.'
+      [[ -n $TARGET_CONTEXT && -n $target_output && -z $extra ]] || die 'Use target|login-context|namespace|output-path; capture each context after oc login.'
+      NAMESPACE=${NAMESPACE//\{application\}/$application}
+      valid_namespace "$NAMESPACE" || die "Invalid namespace for $TARGET."
+      if [[ $dry != --dry-run ]]; then target_oc whoami >/dev/null; fi
+      for definition in "${SECRETS[@]}"; do
+        IFS='|' read -r mode name template bindings extra <<< "$definition"
+        [[ -z $extra && -n $template && -n $bindings ]] || die 'Use mode|name|template|key=VARIABLE mappings.'
+        name=$(expand "$name" "$application")
+        template=$(expand "$template" "$application" "$name")
+        relative=$(expand "$target_output" "$application" "$name")
+        valid_name "$name" || die "Invalid Secret name: $name"
+        check_output "$relative"
+        case "$mode" in existing|override) ;; *) die "Use existing or override: $mode" ;; esac
+        identity="$TARGET_CONTEXT/$NAMESPACE/$name"
+        [[ $seen_names != *"|$identity|"* && $seen_paths != *"|$relative|"* ]] || die 'Duplicate Secret name or output path.'
+        seen_names="$seen_names$identity|"; seen_paths="$seen_paths$relative|"
+        paths+=("$application/$relative")
+        printf '[%s/%s] %s/%s -> %s\n' "$TARGET" "$mode" "$NAMESPACE" "$name" "$relative" >&2
+        [[ $dry != --dry-run ]] || continue
+        mkdir -p -- "$WORK_DIR/output/$application/$(dirname -- "$relative")"
+        render_template "$mode" "$name" "$application" "$template" "$bindings" \
+          | seal_input "$name" "$application" > "$WORK_DIR/output/$application/$relative"
+        [[ -s $WORK_DIR/output/$application/$relative ]] || die 'kubeseal returned empty output.'
+        seal --validate < "$WORK_DIR/output/$application/$relative" > /dev/null
+      done
     done
   done
   [[ $dry != --dry-run ]] || return 0

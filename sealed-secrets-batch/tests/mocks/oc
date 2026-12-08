@@ -3,9 +3,12 @@ set -euo pipefail
 source_context=${SOURCE_CONTEXT:-source-context}
 target_context=${MOCK_TARGET_CONTEXT:-target-context}
 source_ns=${MOCK_SOURCE_NAMESPACE:-source-ns}
-if [[ "$*" == 'config current-context' ]]; then printf '%s\n' "$target_context"; exit 0; fi
+if [[ "$*" == 'config current-context' ]]; then [[ ${MOCK_NO_CURRENT:-false} == false ]]; printf '%s\n' "$target_context"; exit 0; fi
 [[ $1 == --context=* ]]
 context=${1#*=}
+if [[ ${MOCK_MULTI_TARGETS:-false} == true ]]; then
+  case "$context" in ota-context|prd-context) target_context=$context ;; esac
+fi
 shift
 if [[ "$*" == 'project -q' ]]; then
   if [[ ${MOCK_NO_PROJECT:-} == target && $context == "$target_context" ]]; then exit 0; fi
@@ -14,7 +17,7 @@ if [[ "$*" == 'project -q' ]]; then
   exit 0
 fi
 if [[ $1 == whoami ]]; then
-  [[ ${MOCK_LOGIN_FAIL:-} != target ]] || exit 1
+  [[ ${MOCK_LOGIN_FAIL:-} != target && ${MOCK_LOGIN_FAIL:-} != "$context" ]] || exit 1
   printf 'test-user\n'; exit 0
 fi
 if [[ $1 == -n ]]; then namespace=$2; shift 2; else namespace=''; fi

@@ -7,12 +7,14 @@ One Bash script to create or replace namespace-wide Bitnami Sealed Secrets and c
 Requires Bash 3.2+, `oc`, `kubeseal`, Git and standard shell utilities. Use Terminal on macOS or Git Bash on Windows. The target cluster must already have Bitnami Sealed Secrets installed.
 
 1. Make sure Git can authenticate to your repositories using SSH or your HTTPS credential helper, and that your Git author name/email are configured.
-2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `KEY_NAME`, `SECRETS` and `OUTPUT_PATH`. Relative paths are resolved from the config's directory.
-3. Log in, select the namespace, and supply your values:
+2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `KEY_NAME`, `SECRETS`, and the namespaces/output paths in `TARGETS`. Relative paths are resolved from the config's directory.
+3. Log in to both clusters, save each login context, and supply your value once:
 
 ```bash
-oc login https://api.target.example.com:6443
-oc project my-namespace
+oc login https://api.ota.example.com:6443
+export OTA_CONTEXT="$(oc config current-context)"
+oc login https://api.prd.example.com:6443
+export PRD_CONTEXT="$(oc config current-context)"
 read -rs -p 'Secret value: ' SECRET_VALUE; printf '\n'
 export SECRET_VALUE
 bash reseal-secret.sh local.conf --dry-run
@@ -20,13 +22,36 @@ bash reseal-secret.sh local.conf
 unset SECRET_VALUE
 ```
 
-The dry run lists destinations without cloning repositories or reading/sealing secrets. A normal run renders and validates every entry before copying encrypted files into each application's checkout, creating one commit per changed repository, and pushing each current branch to its own `origin`. Set `PUSH=false` for a local commit only. Git URLs are cloned automatically into temporary directories, using the remote default branch unless you specify a branch. Successful pushes clean up the clones. With `PUSH=false`, or if a commit/push fails, the script prints the retained clone directory so you can inspect or push the work. Secret/auth temporary files are cleaned up separately. Pushes across repositories are sequential, not atomic: a later push can fail after earlier ones succeed; the error identifies the repository to resolve.
+The dry run lists destinations without cloning repositories or reading/sealing secrets. A normal run seals each entry separately for every target cluster/namespace and validates all results before copying encrypted files into each application's checkout, creating one commit per changed repository, and pushing each current branch to its own `origin`. Set `PUSH=false` for a local commit only. Git URLs are cloned automatically into temporary directories, using the remote default branch unless you specify a branch. Successful pushes clean up the clones. With `PUSH=false`, or if a commit/push fails, the script prints the retained clone directory so you can inspect or push the work. Secret/auth temporary files are cleaned up separately. Pushes across repositories are sequential, not atomic: a later push can fail after earlier ones succeed; the error identifies the repository to resolve.
 
 Nothing is applied to the cluster. Your usual deployment process applies the generated files. Replacement is complete at the generated manifest level; reconciliation of an existing live Secret follows your controller/GitOps configuration.
 
 HTTPS and SSH Git URLs are supported. Keep tokens out of URLs; use your normal Git authentication. A branch specified after the URL must already exist and must be a branch, not a tag. Do not list the same repository under different URL spellings.
 
 Existing local paths still work (`app-name|../checkout`), using the checkout's current branch. Local checkouts must be clean; when pushing, the branch must exist on origin and have no unpushed commits.
+
+## OTA and PRD from the same value
+
+```bash
+# target | saved login context | namespace | filename in the app repository
+TARGETS=(
+  "ota|${OTA_CONTEXT:-}|my-team-ota|secrets/{secret}-ota.yaml"
+  "prd|${PRD_CONTEXT:-}|my-team-prd|secrets/{secret}-prd.yaml"
+)
+```
+
+For `app-one-secret`, this creates:
+
+| File | Secret name | Namespace | Sealing cluster |
+| --- | --- | --- | --- |
+| `secrets/app-one-secret-ota.yaml` | `app-one-secret` | `my-team-ota` | OTA |
+| `secrets/app-one-secret-prd.yaml` | `app-one-secret` | `my-team-prd` | PRD |
+
+Both files contain the same supplied key/value, encrypted separately using each cluster's controller and bound to that target namespace. Both files go into one commit per app repository. If either target cannot seal or validate, no generated files are committed or pushed for any app. Configure deployments to select only the file for their environment.
+
+Each target explicitly selects its saved login context; the current context after the second login does not determine where the other file is sealed. Both logins must still be valid. This script uses the namespace in `TARGETS`; it does not change your current `oc project`. The namespace may contain `{application}`, for example `{application}-ota`.
+
+To process just one environment, keep only its entry in `TARGETS`. For the earlier current-project workflow, set `TARGETS=()` and `OUTPUT_PATH='overlays/{namespace}/secrets/{secret}.yaml'`, then use `oc login` and `oc project` before running.
 
 ## Two modes
 
@@ -42,15 +67,15 @@ SECRETS=(
 ```
 
 - `override`: use supplied values only to create or replace the complete generated Secret.
-- `existing`: read the mapped keys from a live source Secret and fill the same template before sealing for the target cluster.
+- `existing`: read the mapped keys from a live source Secret and fill the same template before sealing for each target cluster.
 
 Each application gets every listed Secret. Add more entries to `SECRETS` for more secret types. The generic `sealed-secret.template` uses `{{SECRET_KEY}}` for the configured key name and `{{SECRET_VALUE_BASE64}}` for its value. In `existing` mode the configured key is also the key read from the source Secret. Values are base64 encoded safely, rather than interpolated as YAML strings. For multiple keys, use a custom text template with those keys and value placeholders, and space-separated mappings such as `username=USERNAME token=TOKEN` (filling `{{USERNAME_BASE64}}` and `{{TOKEN_BASE64}}`).
 
-Names and paths support `{application}`, `{namespace}` and `{secret}` where applicable. Templates support `{{SECRET_NAME}}`, `{{NAMESPACE}}`, `{{APPLICATION}}`, `{{SECRET_KEY}}` for a single-key template, and mapped base64 values. The config is trusted Bash code: only source configs you control.
+Names and paths support `{application}`, `{namespace}`, `{secret}` and `{target}` where applicable. Templates support `{{SECRET_NAME}}`, `{{NAMESPACE}}`, `{{APPLICATION}}`, `{{SECRET_KEY}}` for a single-key template, and mapped base64 values. The config is trusted Bash code: only source configs you control.
 
 ## Copy from another cluster
 
-Change the relevant mode to `existing`, then save the source login before switching to the destination:
+Change the relevant mode to `existing`, then save the source login before logging in to the targets:
 
 ```bash
 oc login https://api.source.example.com:6443
@@ -58,8 +83,7 @@ oc project source-namespace
 export SOURCE_CONTEXT="$(oc config current-context)"
 export SOURCE_NAMESPACE="$(oc project -q)"
 
-oc login https://api.target.example.com:6443
-oc project target-namespace
+# Log in to OTA and PRD and export their contexts as shown above.
 bash reseal-secret.sh local.conf
 ```
 
@@ -91,6 +115,6 @@ The controller is the Bitnami component that decrypts Sealed Secrets inside the 
 bash tests/run-tests.sh
 ```
 
-Offline tests use mock `oc`/`kubeseal` commands and real temporary Git repositories. They cover Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/Harbor integration and execution on macOS/Windows have not been verified here.
+Offline tests use mock `oc`/`kubeseal` commands and real temporary Git repositories. They cover OTA/PRD output names, shared input values, per-target namespaces and cluster selection, validation failures across targets, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/Harbor integration and execution on macOS/Windows have not been verified here.
 
 Keep real secret values out of Git and do not run the script with shell tracing enabled. Encryption is randomized, so resealing unchanged values can still produce a new commit.

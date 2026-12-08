@@ -38,7 +38,7 @@ cp -R "$ROOT/templates" "$TEST_DIR/templates"
 cp "$ROOT/reseal-config.conf" "$TEST_DIR/config.conf"
 # These are test-owned paths, emitted as quoted Bash assignments.
 printf '\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout-b")\nHARBOR_REGISTRY=harbor.example.test\nHARBOR_TEST_IMAGE="harbor.example.test/private/{application}:test"\n' >> "$TEST_DIR/config.conf"
-printf 'SECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE" "override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
+printf 'TARGETS=()\nOUTPUT_PATH="overlays/{namespace}/secrets/{secret}.yaml"\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE" "override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/original.conf"
 run || fail 'Mixed batch'
 [[ $(git --git-dir="$TEST_DIR/remote.git" rev-list --count main) == 2 ]] || fail 'No pushed commit'
@@ -218,6 +218,64 @@ git -C "$retained/app-b" cat-file -e HEAD:rejected/app-b-new.yaml || fail 'Rejec
 rm -rf -- "$retained"
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Secret temp files leaked on push rejection'
 printf 'PASS: Git URLs, default/named branches, batch validation, dry run, clone cleanup, commit-only mode and rejected push recovery.\n'
+
+# One supplied value creates OTA and PRD files with the same Secret name.
+git clone -q --bare "$TEST_DIR/remote.git" "$TEST_DIR/targets-a.git"
+git clone -q --bare "$TEST_DIR/remote-b.git" "$TEST_DIR/targets-b.git"
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+printf '\nAPPLICATIONS=("app-a|file://%s/targets-a.git" "app-b|file://%s/targets-b.git")\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE")\nTARGETS=("ota|ota-context|{application}-ota|secrets/{secret}-ota.yaml" "prd|prd-context|{application}-prd|secrets/{secret}-prd.yaml")\n' "$TEST_DIR" "$TEST_DIR" >> "$TEST_DIR/config.conf"
+cp "$TEST_DIR/config.conf" "$TEST_DIR/targets.conf"
+export SECRET_VALUE='test-only-same-value-for-both-clusters'
+export MOCK_MULTI_TARGETS=true MOCK_NO_CURRENT=true
+before_a=$(git --git-dir="$TEST_DIR/targets-a.git" rev-list --count main)
+before_b=$(git --git-dir="$TEST_DIR/targets-b.git" rev-list --count main)
+run || fail 'OTA/PRD batch'
+[[ $(git --git-dir="$TEST_DIR/targets-a.git" rev-list --count main) == $((before_a + 1)) ]] || fail 'Expected one commit for both app A targets'
+[[ $(git --git-dir="$TEST_DIR/targets-b.git" rev-list --count main) == $((before_b + 1)) ]] || fail 'Expected one commit for both app B targets'
+for app in a b; do
+  for target in ota prd; do
+    sealed=$(git --git-dir="$TEST_DIR/targets-$app.git" show "main:secrets/app-$app-api-key-$target.yaml")
+    [[ $sealed == *"name: app-$app-api-key"* ]] || fail 'Secret name changed between targets'
+    [[ $sealed == *"namespace: app-$app-$target"* ]] || fail 'Wrong target namespace'
+    [[ $sealed == *"MOCK_${target}-context_app-$app-$target"* ]] || fail 'Wrong sealing cluster'
+    grep "^validate-context $target-context/app-$app-$target$" "$MOCK_LOG" >/dev/null || fail 'Wrong validation cluster'
+  done
+done
+[[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Multi-target temp files leaked'
+head_a=$(git --git-dir="$TEST_DIR/targets-a.git" rev-parse main)
+head_b=$(git --git-dir="$TEST_DIR/targets-b.git" rev-parse main)
+# A missing login or failed PRD validation must publish neither target.
+export MOCK_LOGIN_FAIL=prd-context
+expect_failure
+unset MOCK_LOGIN_FAIL
+export MOCK_VALIDATE_CONTEXT_FAIL=prd-context
+expect_failure
+unset MOCK_VALIDATE_CONTEXT_FAIL
+printf '\nTARGETS=("ota|ota-context|{application}-ota|secrets/{secret}-ota.yaml" "prd||{application}-prd|secrets/{secret}-prd.yaml")\n' >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'capture each context' "$TEST_DIR/run.log" >/dev/null || fail 'Missing context not rejected'
+cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
+# Same filename in one repo would overwrite another target; reject it.
+printf '\nTARGETS=("ota|ota-context|{application}-ota|secrets/{secret}.yaml" "prd|prd-context|{application}-prd|secrets/{secret}.yaml")\n' >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'Duplicate Secret name or output path' "$TEST_DIR/run.log" >/dev/null || fail 'Target path collision not rejected'
+cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
+# Different filenames must not conceal a duplicate destination Secret.
+printf '\nTARGETS=("ota|ota-context|{application}-ota|secrets/{secret}-ota.yaml" "duplicate|ota-context|{application}-ota|secrets/{secret}-other.yaml")\n' >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'Duplicate Secret name or output path' "$TEST_DIR/run.log" >/dev/null || fail 'Duplicate destination not rejected'
+[[ $(git --git-dir="$TEST_DIR/targets-a.git" rev-parse main) == "$head_a" ]] || fail 'App A changed after target failure'
+[[ $(git --git-dir="$TEST_DIR/targets-b.git" rev-parse main) == "$head_b" ]] || fail 'App B changed after target failure'
+cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
+before=$(wc -l < "$MOCK_LOG")
+bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'Multi-target dry run'
+[[ $(wc -l < "$MOCK_LOG") == "$before" ]] || fail 'Multi-target dry run contacted clusters'
+# Existing mode can also render one source Secret into both target clusters.
+printf '\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+unset SECRET_VALUE
+run || fail 'Existing source to multiple targets'
+unset MOCK_MULTI_TARGETS MOCK_NO_CURRENT
+printf 'PASS: OTA/PRD filenames, same name/value, per-target namespace/context validation, one commit per app, target failures and collision protection.\n'
 
 # Reject a push after adding a new Secret; retain the local commit.
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"

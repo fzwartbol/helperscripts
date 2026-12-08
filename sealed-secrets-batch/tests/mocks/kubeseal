@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $1 == "--context=${MOCK_TARGET_CONTEXT:-target-context}" ]]
-[[ $2 == "--namespace=${MOCK_TARGET_NAMESPACE:-test-ns}" ]]
+context=${1#--context=}
+expected_ns=${MOCK_TARGET_NAMESPACE:-test-ns}
+if [[ ${MOCK_MULTI_TARGETS:-false} == true ]]; then
+  expected_ns=${2#--namespace=}
+  case "$context/$expected_ns" in
+    ota-context/app-a-ota|ota-context/app-b-ota|prd-context/app-a-prd|prd-context/app-b-prd) ;;
+    *) exit 1 ;;
+  esac
+else
+  [[ $1 == "--context=${MOCK_TARGET_CONTEXT:-target-context}" ]]
+fi
+[[ $2 == "--namespace=$expected_ns" ]]
 if [[ -n ${CONTROLLER_NAME:-} ]]; then
   [[ " $* " == *" --controller-name=$CONTROLLER_NAME "* ]]
 else
@@ -13,7 +23,10 @@ else
   [[ " $* " != *' --controller-namespace='* ]]
 fi
 if [[ " $* " == *' --validate '* ]]; then
-  cat >/dev/null
+  sealed=$(cat)
+  [[ $sealed == *"MOCK_${context}_${expected_ns}"* ]]
+  [[ ${MOCK_VALIDATE_CONTEXT_FAIL:-} != "$context" ]] || exit 1
+  printf 'validate-context %s/%s\n' "$context" "$expected_ns" >> "$MOCK_LOG"
   [[ ${MOCK_VALIDATE_FAIL:-false} == false ]] || exit 1
   printf 'validate\n' >> "$MOCK_LOG"
   exit 0
@@ -24,6 +37,7 @@ input=$(cat)
 name=$(printf '%s\n' "$input" | sed -n -e 's/^name=//p' -e 's/^  name: "\(.*\)"$/\1/p')
 namespace=$(printf '%s\n' "$input" | sed -n -e 's/^namespace=//p' -e 's/^  namespace: "\(.*\)"$/\1/p')
 [[ -n $name && -n $namespace ]]
-[[ $namespace == "${MOCK_TARGET_NAMESPACE:-test-ns}" ]]
+[[ $namespace == "$expected_ns" ]]
+printf 'seal-context %s/%s/%s\n' "$context" "$namespace" "$name" >> "$MOCK_LOG"
 printf 'seal-target %s/%s\n' "$namespace" "$name" >> "$MOCK_LOG"
-printf 'apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: %s\n  namespace: %s\n  annotations:\n    sealedsecrets.bitnami.com/namespace-wide: "true"\nspec:\n  encryptedData:\n    example: MOCK_CIPHERTEXT\n' "$name" "$namespace"
+printf 'apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: %s\n  namespace: %s\n  annotations:\n    sealedsecrets.bitnami.com/namespace-wide: "true"\nspec:\n  encryptedData:\n    example: MOCK_%s_%s\n' "$name" "$namespace" "$context" "$namespace"
