@@ -67,7 +67,8 @@ if [[ $url == */api/validate ]]; then
     printf 'invalid' > "$output"; printf 400; exit 0
   fi
   case ${MOCK_WEB_FAIL:-} in
-    validate-disabled) printf 'validation disabled' > "$output"; printf 409; exit 0 ;;
+    validate-cert-url) printf "validate can't be used with CertURL (https://cert.example.test/cert.pem)" > "$output"; printf 409; exit 0 ;;
+    validate-disabled) printf 'validation disabled'  > "$output"; printf 409; exit 0 ;;
     validate-html) printf '<html>login</html>' > "$output"; printf 200; exit 0 ;;
   esac
   printf 'validate\n' >> "$MOCK_LOG"
