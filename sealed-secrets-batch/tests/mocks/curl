@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == --disable ]]
+shift
+output='' headers='' url='' accept=false content=false request=false data=false code=false secure=false
+while (( $# )); do
+  case "$1" in
+    --silent) shift ;;
+    --proto) [[ $2 == '=https' ]]; secure=true; shift 2 ;;
+    --connect-timeout|--max-time) shift 2 ;;
+    --request) [[ $2 == POST ]]; request=true; shift 2 ;;
+    --header)
+      case "$2" in
+        @*) headers=${2#@} ;;
+        'Accept: application/yaml') accept=true ;;
+        'Content-Type: application/yaml') content=true ;;
+        *) exit 1 ;;
+      esac
+      shift 2 ;;
+    --data-binary) [[ $2 == @- ]]; data=true; shift 2 ;;
+    --output) output=$2; shift 2 ;;
+    --write-out) [[ $2 == '%{http_code}' ]]; code=true; shift 2 ;;
+    --cacert=*) [[ ${1#*=} == "$WEB_CA_FILE" ]]; shift ;;
+    https://*) url=$1; shift ;;
+    *) exit 1 ;;
+  esac
+done
+[[ $accept == true && $content == true && $request == true && $data == true && $code == true && $secure == true ]]
+[[ -f $headers && -n $output && -n $url ]]
+auth=$(cat "$headers")
+[[ $auth == 'Authorization: Bearer mock-token-'* ]]
+context=${auth#Authorization: Bearer mock-token-}
+if [[ ${MOCK_MULTI_TARGETS:-false} == true ]]; then
+  case "$context/$url" in
+    ota-context/https://sealedsecrets.apps.ota.example.test/api/*|prd-context/https://sealedsecrets.apps.prd.example.test/api/*) ;;
+    *) exit 1 ;;
+  esac
+else
+  [[ $context == "${MOCK_TARGET_CONTEXT:-target-context}" && $url == "${MOCK_EXPECT_WEB_BASE:-https://seal.example.test}/api/"* ]]
+fi
+printf 'web-request %s %s\n' "$context" "$url" >> "$MOCK_LOG"
+input=$(cat)
+case ${MOCK_WEB_FAIL:-} in
+  network) exit 7 ;;
+  unauthorized) printf 'denied' > "$output"; printf 401; exit 0 ;;
+  redirect) printf 'redirect' > "$output"; printf 302; exit 0 ;;
+  html) printf '<html>SSO login</html>' > "$output"; printf 200; exit 0 ;;
+esac
+expected_scope=namespace-wide
+if [[ ${MOCK_MULTI_TARGETS:-false} == true && $context == ota-context ]]; then expected_scope=cluster-wide; fi
+[[ $input == *"sealedsecrets.bitnami.com/$expected_scope:"* ]]
+name=$(printf '%s\n' "$input" | sed -n 's/^  name: "\{0,1\}\([^" ]*\)"\{0,1\}$/\1/p')
+namespace=$(printf '%s\n' "$input" | sed -n 's/^  namespace: "\{0,1\}\([^" ]*\)"\{0,1\}$/\1/p')
+[[ -n $name && -n $namespace ]]
+if [[ ${MOCK_MULTI_TARGETS:-false} == true ]]; then
+  case "$context/$namespace" in
+    ota-context/ota-selected|ota-context/ota|ota-context/app-a-ota|ota-context/app-b-ota|prd-context/app-a-prd|prd-context/app-b-prd) ;;
+    *) exit 1 ;;
+  esac
+else
+  [[ $namespace == "${MOCK_TARGET_NAMESPACE:-test-ns}" ]]
+fi
+if [[ $url == */api/validate ]]; then
+  [[ $input == *"MOCK_${context}_${namespace}"* ]]
+  printf 'validate-context %s/%s\n' "$context" "$namespace" >> "$MOCK_LOG"
+  if [[ ${MOCK_VALIDATE_FAIL:-false} == true || ${MOCK_VALIDATE_CONTEXT_FAIL:-} == "$context" ]]; then
+    printf 'invalid' > "$output"; printf 400; exit 0
+  fi
+  case ${MOCK_WEB_FAIL:-} in
+    validate-disabled) printf 'validation disabled' > "$output"; printf 409; exit 0 ;;
+    validate-html) printf '<html>login</html>' > "$output"; printf 200; exit 0 ;;
+  esac
+  printf 'validate\n' >> "$MOCK_LOG"
+  printf OK > "$output"; printf 200; exit 0
+fi
+[[ $url == */api/kubeseal && $input == *'kind: Secret'* && $input != *oldscope=true* ]]
+printf 'seal-context %s/%s/%s\n' "$context" "$namespace" "$name" >> "$MOCK_LOG"
+printf 'seal-target %s/%s\n' "$namespace" "$name" >> "$MOCK_LOG"
+case ${MOCK_WEB_FAIL:-} in
+  raw) printf '%s' "$input" > "$output"; printf 200; exit 0 ;;
+  wrong-name) name=wrong-name ;;
+  wrong-scope) expected_scope=strict ;;
+esac
+printf 'apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: %s\n  namespace: %s\n  annotations:\n    sealedsecrets.bitnami.com/%s: "true"\nspec:\n  encryptedData:\n    example: MOCK_%s_%s\n' "$name" "$namespace" "$expected_scope" "$context" "$namespace" > "$output"
+printf 200

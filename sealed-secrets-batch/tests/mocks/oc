@@ -37,7 +37,8 @@ if [[ "$*" == 'project -q' ]]; then
 fi
 if [[ $1 == whoami ]]; then
   [[ ${MOCK_LOGIN_FAIL:-} != target && ${MOCK_LOGIN_FAIL:-} != "$context" ]] || exit 1
-  printf 'test-user\n'; exit 0
+  if [[ ${2:-} == -t ]]; then printf 'mock-token-%s' "$context"; else printf 'test-user\n'; fi
+  exit 0
 fi
 if [[ $1 == -n ]]; then namespace=$2; shift 2; else namespace=''; fi
 operation=$1; shift
@@ -82,17 +83,23 @@ case "$operation" in
       printf '%s\n' "$input" | sed -n -e 's/^type=//p' -e 's/^type: //p'
       exit 0
     fi
-    name=$(printf '%s\n' "$input" | sed -n 's/^  name: "\(.*\)"$/\1/p')
-    ns=$(printf '%s\n' "$input" | sed -n 's/^  namespace: "\(.*\)"$/\1/p')
+    [[ $input != '<html>'* ]] || exit 1
+    name=$(printf '%s\n' "$input" | sed -n 's/^  name: "\{0,1\}\([^" ]*\)"\{0,1\}$/\1/p')
+    ns=$(printf '%s\n' "$input" | sed -n 's/^  namespace: "\{0,1\}\([^" ]*\)"\{0,1\}$/\1/p')
     [[ $input != *oldscope=true* ]]
-    if [[ $name == *-api-key || $name == *-secret || $name == *-new || $name == shared ]]; then
+    if [[ $input == *'kind: Secret'* && ( $name == *-api-key || $name == *-secret || $name == *-new || $name == shared ) ]]; then
       expected=$MOCK_SOURCE_KEY
       if [[ $name == *-api-key ]]; then expected=$(printf '%s' "$SECRET_VALUE" | base64 | tr -d '\r\n'); fi
       actual=$(printf '%s\n' "$input" | sed -n "s/^  \"${MOCK_SECRET_KEY:-api-key}\": \"\\(.*\\)\"$/\\1/p")
       [[ $actual == "$expected" ]] || { printf 'Value did not round-trip\n' >&2; exit 1; }
     fi
-    printf 'v1\tSecret\t%s\t%s\t' "$name" "$ns"
+    api=v1; kind=Secret
+    if [[ $input == *'kind: SealedSecret'* ]]; then api=bitnami.com/v1alpha1; kind=SealedSecret; fi
+    printf '%s\t%s\t%s\t%s\t' "$api" "$kind" "$name" "$ns"
     if [[ $input == *'cluster-wide:'* ]]; then printf 'true'; fi
+    printf '\t'
+    if [[ $input == *'namespace-wide:'* ]]; then printf 'true'; fi
+    printf '\t'
     if [[ $input == *'stringData:'* ]]; then printf 'forbidden'; fi
     ;;
   *) printf 'Unexpected oc operation: %s\n' "$operation" >&2; exit 1 ;;

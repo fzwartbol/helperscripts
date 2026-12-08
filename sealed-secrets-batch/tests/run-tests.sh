@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Offline: real Git; mock oc/kubeseal. No jq or Python.
+# Offline: real Git; mock oc/curl. No jq or Python.
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/reseal-tests.XXXXXXXX")
 trap 'rm -rf -- "$TEST_DIR"' EXIT
 mkdir "$TEST_DIR/bin" "$TEST_DIR/tmp"
-cp "$ROOT/tests/mocks/oc" "$ROOT/tests/mocks/kubeseal" "$TEST_DIR/bin/"
+cp "$ROOT/tests/mocks/oc" "$ROOT/tests/mocks/curl" "$TEST_DIR/bin/"
 chmod +x "$TEST_DIR/bin/"*
 export PATH="$TEST_DIR/bin:$PATH" TMPDIR="$TEST_DIR/tmp"
 export GIT_CONFIG_GLOBAL="$TEST_DIR/gitconfig" GIT_CONFIG_NOSYSTEM=1
@@ -38,13 +38,13 @@ cp -R "$ROOT/templates" "$TEST_DIR/templates"
 cp "$ROOT/reseal-config.conf" "$TEST_DIR/config.conf"
 # These are test-owned paths, emitted as quoted Bash assignments.
 printf '\nAPPLICATIONS=("app-a|./checkout" "app-b|./checkout-b")\nHARBOR_REGISTRY=harbor.example.test\nHARBOR_TEST_IMAGE="harbor.example.test/private/{application}:test"\n' >> "$TEST_DIR/config.conf"
-printf 'TARGETS=()\nOUTPUT_PATH="overlays/{namespace}/secrets/{secret}.yaml"\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE" "override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
+printf 'SEALED_SECRETS_WEB_URL=https://seal.example.test\nTARGETS=()\nOUTPUT_PATH="overlays/{namespace}/secrets/{secret}.yaml"\nSECRETS=("existing|{application}-secret|templates/sealed-secret.template|api-key=SECRET_VALUE" "override|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH")\n' >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/original.conf"
 run || fail 'Mixed batch'
 [[ $(git --git-dir="$TEST_DIR/remote.git" rev-list --count main) == 2 ]] || fail 'No pushed commit'
 [[ $(git -C "$TEST_DIR/checkout" diff-tree --no-commit-id --name-only -r HEAD | wc -l) == 2 ]] || fail 'Wrong file count'
 [[ $(grep -c '^image-info$' "$MOCK_LOG") == 2 ]] || fail 'Missing oc image info checks'
-[[ $(grep -c '^validate$' "$MOCK_LOG") == 4 ]] || fail 'Missing controller validation'
+[[ $(grep -c '^validate$' "$MOCK_LOG") == 4 ]] || fail 'Missing web API validation'
 [[ $(grep -c '^read-source source-ns/' "$MOCK_LOG") == 2 ]] || fail 'Existing secrets not read from source'
 [[ $(grep -c '^seal-target test-ns/' "$MOCK_LOG") == 4 ]] || fail 'Secrets not sealed for target'
 grep 'namespace: test-ns' "$TEST_DIR/checkout/overlays/test-ns/secrets/app-a-secret.yaml" >/dev/null || fail 'Target namespace not written'
@@ -78,12 +78,13 @@ printf 'PASS: printed absolute oc path, direct invocation, path with spaces, inv
 export MOCK_NO_PROJECT=target
 expect_failure
 unset MOCK_NO_PROJECT
-export CONTROLLER_NAME=custom-sealer CONTROLLER_NAMESPACE=security
-run || fail 'Optional controller overrides'
-unset CONTROLLER_NAME CONTROLLER_NAMESPACE
+export WEB_CA_FILE="$TEST_DIR/company-ca.pem"
+printf 'test-ca' > "$WEB_CA_FILE"
+run || fail 'Optional web CA'
+unset WEB_CA_FILE
 MOCK_TARGET_NAMESPACE=changed-ns run || fail 'Selected project not used'
 grep 'namespace: changed-ns' "$TEST_DIR/checkout/overlays/changed-ns/secrets/app-a-secret.yaml" >/dev/null || fail 'Namespace not read from login file'
-printf 'PASS: project selection controls namespace; missing project rejected; controller defaults and overrides.\n'
+printf 'PASS: project selection controls namespace; missing project rejected; optional web CA.\n'
 for cluster in source target; do
   export MOCK_LOGIN_FAIL=$cluster
   expect_failure
@@ -102,6 +103,28 @@ export MOCK_MISSING_SECRET=app-b-secret
 expect_failure
 unset MOCK_MISSING_SECRET
 printf 'PASS: bad credentials, denied pull, public image, source and validation failures.\n'
+# Authentication/API errors, raw Secrets and login pages must never reach Git.
+api_head_a=$(git --git-dir="$TEST_DIR/remote.git" rev-parse main)
+api_head_b=$(git --git-dir="$TEST_DIR/remote-b.git" rev-parse main)
+for failure in network unauthorized redirect html raw wrong-name wrong-scope validate-disabled validate-html; do
+  export MOCK_WEB_FAIL=$failure
+  expect_failure
+done
+unset MOCK_WEB_FAIL
+[[ $(git --git-dir="$TEST_DIR/remote.git" rev-parse main) == "$api_head_a" ]] || fail 'Web failure changed first remote'
+[[ $(git --git-dir="$TEST_DIR/remote-b.git" rev-parse main) == "$api_head_b" ]] || fail 'Web failure changed second remote'
+if git -C "$TEST_DIR/checkout" grep 'mock-token-' HEAD; then fail 'OpenShift token committed'; fi
+if grep 'mock-token-' "$TEST_DIR/run.log"; then fail 'OpenShift token logged'; fi
+# A webContext path prefix and trailing slash are supported.
+printf '\nSEALED_SECRETS_WEB_URL="https://seal.example.test/prefix/"\n' >> "$TEST_DIR/config.conf"
+MOCK_EXPECT_WEB_BASE=https://seal.example.test/prefix run || fail 'Web URL path prefix'
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+printf '\nSEALED_SECRETS_WEB_URL="http://seal.example.test"\n' >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'Use an HTTPS web GUI base URL' "$TEST_DIR/run.log" >/dev/null || fail 'Insecure web URL not rejected'
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+printf 'PASS: authenticated web API, HTTP/SSO failures, output identity/scope checks, path prefixes, TLS and token cleanup.\n'
+
 printf '\nOUTPUT_PATH="../escape/{secret}.yaml"\n' >> "$TEST_DIR/config.conf"
 expect_failure
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
@@ -149,8 +172,7 @@ grep 'namespace: source-ns' "$TEST_DIR/checkout/overlays/source-ns/secrets/app-a
 export MOCK_MISSING_KEY=true
 expect_failure
 unset MOCK_MISSING_KEY
-awk '{print} /namespace:/ {print "  annotations:"; print "    sealedsecrets.bitnami.com/cluster-wide: \"true\""}' "$TEST_DIR/templates/sealed-secret.template" > "$TEST_DIR/annotated.template"
-cp "$TEST_DIR/annotated.template" "$TEST_DIR/templates/sealed-secret.template"
+sed 's/{{SCOPE}}/cluster-wide/g' "$ROOT/templates/sealed-secret.template" > "$TEST_DIR/templates/sealed-secret.template"
 expect_failure
 cp "$ROOT/templates/sealed-secret.template" "$TEST_DIR/templates/sealed-secret.template"
 # Existing pull secrets use the same template and validate the copied credentials.

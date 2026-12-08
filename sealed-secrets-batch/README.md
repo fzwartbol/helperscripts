@@ -4,7 +4,7 @@ One Bash script to create or replace Bitnami Sealed Secrets (OTA cluster-wide, P
 
 ## Quick start
 
-Requires Bash 3.2+, `oc`, `kubeseal`, Git and standard shell utilities. Use Terminal on macOS or Git Bash on Windows. The target cluster must already have Bitnami Sealed Secrets installed.
+Requires Bash 3.2+, `oc`, `curl` (7.55+), Git and standard shell utilities. No local `kubeseal` is needed. Use Terminal on macOS or Git Bash on Windows. Each target must already have Bitnami Sealed Secrets and Bakito Sealed Secrets Web (API checked against v3.3.2), with a route accepting its OpenShift bearer token.
 
 1. Make sure Git can authenticate to your repositories using SSH or your HTTPS credential helper, and that your Git author name/email are configured.
 2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `HARBOR_REGISTRY`, a private `HARBOR_TEST_IMAGE`, and the cluster URLs/namespaces/output paths in `TARGETS`. Relative paths are resolved from the config's directory.
@@ -56,11 +56,11 @@ For the default `app-one-harbor-pull` Secret, this creates:
 | `secrets/app-one-harbor-pull_ota.yaml` | `app-one-harbor-pull` | Current OTA project | Cluster-wide / OTA |
 | `secrets/app-one-harbor-pull_prd.yaml` | `app-one-harbor-pull` | `my-team-prd` | Namespace-wide / PRD |
 
-Both files contain the same supplied key/value, encrypted separately using each cluster's controller. The `ota` target uses `--scope=cluster-wide`; `prd` uses `--scope=namespace-wide`. Both files go into one commit per app repository. If either target cannot seal or validate, no generated files are committed or pushed for any app. Configure deployments to select only the file for their environment.
+Both files contain the same supplied key/value, encrypted separately using each cluster's controller. The templates request cluster-wide scope for `ota` and namespace-wide scope for `prd` using the matching Bitnami annotation. Both files go into one commit per app repository. If either target cannot seal or validate, no generated files are committed or pushed for any app. Configure deployments to select only the file for their environment.
 
 The script calls `oc login` once per configured target and captures the resulting context internally. Complete the normal `oc` authentication prompts if needed; credentials are not stored in this config. Each seal/validation uses the captured context, so logging in to PRD does not redirect OTA output to PRD. No OTA/PRD context exports are needed. PRD uses its configured namespace, which may contain `{application}`. OTA uses its current project only as manifest metadata; its encryption is cluster-wide. Change that manifest namespace in your deployment overlay when deploying elsewhere on OTA. You can optionally specify an OTA metadata namespace explicitly, such as `ota|https://api.ota.example.com:6443|ota|secrets/{secret}_ota.yaml`.
 
-To process just one environment, keep only its entry in `TARGETS`. For the earlier current-project workflow, set `TARGETS=()` and `OUTPUT_PATH='overlays/{namespace}/secrets/{secret}.yaml'`, then use `oc login` and `oc project` before running.
+To process just one environment, keep only its entry in `TARGETS`. For the earlier current-project workflow, set `TARGETS=()`, `OUTPUT_PATH='overlays/{namespace}/secrets/{secret}.yaml'`, and `SEALED_SECRETS_WEB_URL` to that cluster's web GUI URL, then use `oc login` and `oc project` before running.
 
 ## Two modes
 
@@ -92,7 +92,7 @@ SECRETS=(
 
 Each application gets every listed Secret. Add more entries to `SECRETS` for more secret types. The generic `sealed-secret.template` uses `{{SECRET_KEY}}` for the configured key name and `{{SECRET_VALUE_BASE64}}` for its value. In `existing` mode the configured key is also the key read from the source Secret. Values are base64 encoded safely, rather than interpolated as YAML strings. For multiple keys, use a custom text template with those keys and value placeholders, and space-separated mappings such as `username=USERNAME token=TOKEN` (filling `{{USERNAME_BASE64}}` and `{{TOKEN_BASE64}}`).
 
-Names and paths support `{application}`, `{namespace}`, `{secret}` and `{target}` where applicable. Templates support `{{SECRET_NAME}}`, `{{NAMESPACE}}`, `{{APPLICATION}}`, `{{SECRET_KEY}}` for a single-key template, and mapped base64 values. The config is trusted Bash code: only source configs you control.
+Names and paths support `{application}`, `{namespace}`, `{secret}` and `{target}` where applicable. Templates support `{{SECRET_NAME}}`, `{{NAMESPACE}}`, `{{APPLICATION}}`, `{{SCOPE}}`, `{{SECRET_KEY}}` for a single-key template, and mapped base64 values. The config is trusted Bash code: only source configs you control.
 
 ## Copy from another cluster
 
@@ -126,9 +126,38 @@ The token acts as the robot's password in registry authentication; the robot use
 
 The script checks that the test image rejects anonymous access and accepts the actual rendered pull credentials using `oc image info`. This checks registry manifest access from your machine; it does not test downloading all layers or running a Pod on OpenShift. Configure `HARBOR_CA_FILE` for an internal CA and `HARBOR_PLATFORM` if needed. Temporary auth files are deleted on exit; use a trusted workstation and appropriate filesystem permissions.
 
-## Controller defaults
+## Sealed Secrets Web API
 
-The controller is the Bitnami component that decrypts Sealed Secrets inside the cluster. Usually no extra setup is needed in this script. If your installation uses a different controller name or namespace from kubeseal's defaults, uncomment `CONTROLLER_NAME` and `CONTROLLER_NAMESPACE` in the config.
+For the usual route naming, the URL is derived automatically:
+
+```text
+https://api.<cluster>.<company>.nl:6443
+    -> https://sealedsecrets.apps.<cluster>.<company>.nl
+```
+
+The script obtains the token for each captured `oc` context and uses it as a bearer token. It sends the rendered Secret over HTTPS to `POST /api/kubeseal` and checks the result with `POST /api/validate`. The web service receives the unencrypted Secret, as it does when using its GUI. Credentials go through stdin/protected temporary files rather than process arguments; temporary files are cleaned up on exit.
+
+For a different route name or a path prefix, set optional overrides:
+
+```bash
+OTA_WEB_URL='https://sealedsecrets.apps.ota.example.com'
+PRD_WEB_URL='https://sealedsecrets.apps.prd.example.com'
+# WEB_CA_FILE='/path/to/company-ca.pem'
+```
+
+Use the web GUI base URL, without `/api/kubeseal`. Requests do not follow redirects, and HTML login pages are rejected. An HTTP 401/403 or redirect means the web route did not accept the cluster token; browser SSO cookies alone do not authenticate this script. TLS verification remains enabled; use `WEB_CA_FILE` if your company CA is not in curl's trust store.
+
+Validation is required before committing. Bakito disables `/api/validate` when configured with an external `certURL`; that setup will fail rather than bypass validation. No controller name/namespace setting is needed in this script: the web service manages that connection.
+
+Custom Secret templates must include the scope annotation used by the bundled templates:
+
+```yaml
+metadata:
+  annotations:
+    sealedsecrets.bitnami.com/{{SCOPE}}: "true"
+```
+
+API reference: [Bakito v3.3.2](https://github.com/bakito/sealed-secrets-web/tree/v3.3.2), including its [sealing handler](https://github.com/bakito/sealed-secrets-web/blob/v3.3.2/pkg/handler/kubeseal.go) and [validation handler](https://github.com/bakito/sealed-secrets-web/blob/v3.3.2/pkg/handler/validate.go).
 
 ## Tests
 
@@ -136,6 +165,6 @@ The controller is the Bitnami component that decrypts Sealed Secrets inside the 
 bash tests/run-tests.sh
 ```
 
-Offline tests use mock `oc`/`kubeseal` commands and real temporary Git repositories. They cover OTA cluster-wide and PRD namespace-wide annotations, optional OTA manifest namespaces, automatic target login, one login per cluster across multiple apps, underscore output names, shared input values, per-target namespaces and cluster selection, validation failures across targets, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/Harbor integration and execution on macOS/Windows have not been verified here.
+Offline tests use mock `oc`/`curl` commands and real temporary Git repositories. They cover bearer authentication, per-cluster web routes, rejected HTTP/SSO responses, validation and output checks, OTA cluster-wide and PRD namespace-wide annotations, optional OTA manifest namespaces, automatic target login, one login per cluster across multiple apps, underscore output names, shared input values, per-target namespaces and cluster selection, validation failures across targets, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/web API/Harbor integration and execution on macOS/Windows have not been verified here.
 
 Keep real secret values out of Git and do not run the script with shell tracing enabled. Encryption is randomized, so resealing unchanged values can still produce a new commit.

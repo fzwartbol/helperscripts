@@ -23,11 +23,41 @@ valid_name() {
 }
 source_oc() { "$OC_BIN" --context="$SOURCE_CONTEXT" "$@"; }
 target_oc() { "$OC_BIN" --context="$TARGET_CONTEXT" "$@"; }
-seal() {
-  local -a options=(--context="$TARGET_CONTEXT" --namespace="$NAMESPACE")
-  if [[ -n ${CONTROLLER_NAME:-} ]]; then options+=(--controller-name="$CONTROLLER_NAME"); fi
-  if [[ -n ${CONTROLLER_NAMESPACE:-} ]]; then options+=(--controller-namespace="$CONTROLLER_NAMESPACE"); fi
-  kubeseal "${options[@]}" "$@"
+web_api() {
+  local endpoint=$1 token status response="$WORK_DIR/web-response" headers="$WORK_DIR/web-headers"
+  local -a options=()
+  token=$(target_oc whoami -t)
+  [[ -n $token && $token != *$'\n'* && $token != *$'\r'* ]] || die 'No usable OpenShift login token.'
+  printf 'Authorization: Bearer %s\n' "$token" > "$headers"
+  unset token
+  if [[ -n ${WEB_CA_FILE:-} ]]; then options+=(--cacert="$WEB_CA_FILE"); fi
+  # No redirects or curlrc: never forward credentials/body to a login page.
+  status=$(curl --disable --silent --proto '=https' --connect-timeout 10 --max-time 60 \
+    "${options[@]+"${options[@]}"}" --request POST --header "@$headers" \
+    --header 'Accept: application/yaml' --header 'Content-Type: application/yaml' \
+    --data-binary @- --output "$response" --write-out '%{http_code}' \
+    "$WEB_URL/api/$endpoint") || die "Web API connection failed for $TARGET. Check its URL and CA trust."
+  rm -f -- "$headers"
+  [[ $status == 200 ]] || die "Web API $endpoint failed for $TARGET (HTTP $status). Check token access and whether validation is enabled."
+  cat "$response"
+  rm -f -- "$response"
+}
+# Inspect identity and scope without displaying Secret data on errors.
+manifest_identity() {
+  secret_field '{.apiVersion}{"\t"}{.kind}{"\t"}{.metadata.name}{"\t"}{.metadata.namespace}{"\t"}{.metadata.annotations.sealedsecrets\.bitnami\.com/cluster-wide}{"\t"}{.metadata.annotations.sealedsecrets\.bitnami\.com/namespace-wide}{"\t"}{.stringData}{.spec.template.data}{.spec.template.stringData}'
+}
+expected_identity() {
+  local api=$1 kind=$2 name=$3 cluster_scope='' namespace_scope=''
+  if [[ $SCOPE == cluster-wide ]]; then cluster_scope=true; else namespace_scope=true; fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t' "$api" "$kind" "$name" "$NAMESPACE" "$cluster_scope" "$namespace_scope"
+}
+validate_sealed() {
+  local file=$1 name=$2 identity expected result
+  identity=$(manifest_identity < "$file")
+  expected=$(expected_identity bitnami.com/v1alpha1 SealedSecret "$name")
+  [[ $identity == "$expected" ]] || die 'Web API returned an unexpected name, namespace, scope, or document type.'
+  result=$(web_api validate < "$file")
+  [[ $result == OK ]] || die 'Web API did not confirm validation; check the URL and SSO access.'
 }
 # Inspect a local Secret using oc's JSONPath printer; nothing is applied.
 secret_field() {
@@ -42,6 +72,7 @@ render_template() {
   content=${content//\{\{SECRET_NAME\}\}/$name}
   content=${content//\{\{NAMESPACE\}\}/$NAMESPACE}
   content=${content//\{\{APPLICATION\}\}/$application}
+  content=${content//\{\{SCOPE\}\}/$SCOPE}
   if [[ $mode == existing ]]; then
     : "${SOURCE_CONTEXT:?Set SOURCE_CONTEXT from the source login before running existing mode.}"
     raw=$(source_oc -n "${SOURCE_NAMESPACE:-$(source_oc project -q)}" get secret "$name" -o json)
@@ -100,12 +131,12 @@ check_pull_secret() {
 seal_input() {
   local name=$1 application=$2 raw identity expected kind
   raw=$(cat)
-  identity=$(printf '%s' "$raw" | secret_field '{.apiVersion}{"\t"}{.kind}{"\t"}{.metadata.name}{"\t"}{.metadata.namespace}{"\t"}{.metadata.annotations.sealedsecrets\.bitnami\.com/cluster-wide}{.stringData}')
-  expected=$(printf 'v1\tSecret\t%s\t%s\t' "$name" "$NAMESPACE")
-  [[ $identity == "$expected" ]] || die 'Template must produce one matching Secret, with no cluster-wide annotation or stringData.'
+  identity=$(printf '%s' "$raw" | manifest_identity)
+  expected=$(expected_identity v1 Secret "$name")
+  [[ $identity == "$expected" ]] || die 'Template must produce one matching Secret with the requested scope annotation and no stringData.'
   kind=$(printf '%s' "$raw" | secret_field '{.type}')
   if [[ $kind == kubernetes.io/dockerconfigjson ]]; then check_pull_secret "$raw" "$application" "$name"; fi
-  printf '%s\n' "$raw" | seal --scope="$SCOPE" --allow-empty-data --format=yaml
+  printf '%s\n' "$raw" | web_api kubeseal
 }
 
 WORK_DIR=''; CLONE_DIR=''; KEEP_CLONES=false
@@ -135,7 +166,7 @@ check_output() {
   [[ ! -e $current || -f $current ]] || die "Output is not a regular file: $relative"
 }
 main() {
-  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id target_definition target_output identity cluster
+  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id target_definition target_output identity cluster web_url
   local seen_names='|' seen_paths='|' seen_apps='|'
   local -a paths=() repositories=() applications=() branches=() repo_ids=() clone_options=() resolved_targets=()
   cd -- "$(dirname -- "$config")"
@@ -151,13 +182,14 @@ main() {
   [[ -f $OC_BIN && -x $OC_BIN ]] || die "oc location is not an executable file: $OC_BIN"
   OC_BIN="$(cd -- "$(dirname -- "$OC_BIN")" && pwd -P)/$(basename -- "$OC_BIN")"
   printf 'Using oc: %s\n' "$OC_BIN" >&2
-  need kubeseal git base64 tr
+  need curl git base64 tr
   # Without TARGETS, keep the single currently selected cluster/project workflow.
   if [[ -z ${TARGETS[*]:-} ]]; then
     TARGET_CONTEXT=$("$OC_BIN" config current-context)
     NAMESPACE=$(target_oc project -q)
     valid_namespace "$NAMESPACE" || die 'Run oc project NAMESPACE first.'
-    resolved_targets=("current|$TARGET_CONTEXT|$NAMESPACE|$OUTPUT_PATH")
+    : "${SEALED_SECRETS_WEB_URL:?Set SEALED_SECRETS_WEB_URL for the current-project workflow.}"
+    resolved_targets=("current|$TARGET_CONTEXT|$NAMESPACE|$OUTPUT_PATH|$SEALED_SECRETS_WEB_URL")
   else
     # Log in once per target, before processing apps; retain the resulting contexts.
     for target_definition in "${TARGETS[@]}"; do
@@ -169,6 +201,16 @@ main() {
       fi
       [[ $cluster == https://?* && ( $TARGET == ota || -n $NAMESPACE ) && -n $target_output && -z $extra ]] \
         || die 'Use target|https://cluster:port|namespace|output-path (OTA may omit namespace).'
+      case "$TARGET" in
+        ota) web_url=${OTA_WEB_URL:-} ;;
+        prd) web_url=${PRD_WEB_URL:-} ;;
+        *) web_url=${SEALED_SECRETS_WEB_URL:-} ;;
+      esac
+      if [[ -z $web_url ]]; then
+        [[ $cluster == https://api.* ]] || die 'Set OTA_WEB_URL or PRD_WEB_URL when the API hostname does not start with api.'
+        web_url=${cluster#https://api.}; web_url=${web_url%%:*}; web_url=${web_url%/}
+        web_url="https://sealedsecrets.apps.$web_url"
+      fi
       TARGET_CONTEXT=$cluster # A dry run identifies targets without logging in.
       if [[ $dry != --dry-run ]]; then
         printf 'Logging in to %s: %s\n' "$TARGET" "$cluster" >&2
@@ -181,7 +223,7 @@ main() {
         if [[ $dry != --dry-run ]]; then NAMESPACE=$(target_oc project -q); fi
         valid_namespace "$NAMESPACE" || die 'OTA has no selected project. Add a manifest namespace to its target entry.'
       fi
-      resolved_targets+=("$TARGET|$TARGET_CONTEXT|$NAMESPACE|$target_output")
+      resolved_targets+=("$TARGET|$TARGET_CONTEXT|$NAMESPACE|$target_output|$web_url")
     done
   fi
   [[ ${#APPLICATIONS[@]} -gt 0 && ${#SECRETS[@]} -gt 0 ]] || die 'The batch is empty.'
@@ -238,8 +280,10 @@ main() {
     repositories+=("$CHECKOUT"); applications+=("$application"); branches+=("$branch")
     seen_paths='|'
     for target_definition in "${resolved_targets[@]}"; do
-      IFS='|' read -r TARGET TARGET_CONTEXT NAMESPACE target_output extra <<< "$target_definition"
+      IFS='|' read -r TARGET TARGET_CONTEXT NAMESPACE target_output WEB_URL extra <<< "$target_definition"
       valid_namespace "$TARGET" || die 'Invalid target name.'
+      WEB_URL=${WEB_URL%/}
+      [[ $WEB_URL == https://?* && $WEB_URL != *'@'* && $WEB_URL != *'?'* && $WEB_URL != *'#'* && -z $extra ]] || die 'Use an HTTPS web GUI base URL without credentials or query parameters.'
       SCOPE=namespace-wide
       if [[ $TARGET == ota ]]; then SCOPE=cluster-wide; fi
       NAMESPACE=${NAMESPACE//\{application\}/$application}
@@ -263,8 +307,8 @@ main() {
         mkdir -p -- "$WORK_DIR/output/$application/$(dirname -- "$relative")"
         render_template "$mode" "$name" "$application" "$template" "$bindings" \
           | seal_input "$name" "$application" > "$WORK_DIR/output/$application/$relative"
-        [[ -s $WORK_DIR/output/$application/$relative ]] || die 'kubeseal returned empty output.'
-        seal --validate < "$WORK_DIR/output/$application/$relative" > /dev/null
+        [[ -s $WORK_DIR/output/$application/$relative ]] || die 'Web API returned empty output.'
+        validate_sealed "$WORK_DIR/output/$application/$relative" "$name"
       done
     done
   done
