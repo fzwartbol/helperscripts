@@ -437,8 +437,9 @@ expect_failure
 [[ $(git -C "$TEST_DIR/checkout" rev-parse HEAD) != "$remote_before" ]] || fail 'Local commit missing'
 expect_failure
 printf 'PASS: push rejection preserves local commit and refuses accidental rerun.\n'
-# Company Bitbucket PRs: real Git clones/pushes, mocked HTTP; no external service.
-export MOCK_PR_REPOS="$TEST_DIR/pr-repos" BITBUCKET_TOKEN='test-only-bitbucket-token'
+# Company Bitbucket browser links: real Git clones/pushes; no Bitbucket HTTP calls.
+export MOCK_PR_REPOS="$TEST_DIR/pr-repos"
+unset BITBUCKET_TOKEN
 mkdir "$MOCK_PR_REPOS"
 for app in a b; do
   git clone -q --bare "$TEST_DIR/remote-b.git" "$MOCK_PR_REPOS/app-$app.git"
@@ -450,44 +451,55 @@ git config --file "$GIT_CONFIG_GLOBAL" url."file://$MOCK_PR_REPOS/app-b.git".ins
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
 printf '\nCREATE_PR=true\nAPPLICATIONS=("app-a|ssh://git@bitbucket.example.test:7999/TEAM/app-a.git" "app-b|https://bitbucket.example.test/bitbucket/scm/TEAM/app-b.git|deploy")\nSECRETS=("copy|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\nOUTPUT_PATH="pr/{secret}.yaml"\n' >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/pr.conf"
-run || fail 'Sequential Bitbucket PR batch'
-grep -F 'PR [app-a]: https://bitbucket.example.test/projects/TEAM/repos/app-a/pull-requests/42' "$TEST_DIR/run.log" >/dev/null || fail 'SSH-derived PR URL wrong'
-grep -F 'PR [app-b]: https://bitbucket.example.test/bitbucket/projects/TEAM/repos/app-b/pull-requests/42' "$TEST_DIR/run.log" >/dev/null || fail 'HTTPS-derived PR URL wrong'
-pr_line=$(grep -n 'PR \[app-a\]' "$TEST_DIR/run.log" | cut -d: -f1)
+run || fail 'Sequential Bitbucket branch batch'
+pr_branch=$(git --git-dir="$MOCK_PR_REPOS/app-a.git" for-each-ref --format='%(refname)' refs/heads/sealed-secrets/)
+[[ -n $pr_branch && $pr_branch != *$'\n'* ]] || fail 'Expected one published branch'
+encoded_branch=${pr_branch//\//%2F}
+grep -Fx "Create pull request [app-a]: https://bitbucket.example.test/projects/TEAM/repos/app-a/pull-requests?create&sourceBranch=$encoded_branch&targetBranch=refs%2Fheads%2Fmain" "$TEST_DIR/run.log" >/dev/null || fail 'SSH-derived PR URL wrong'
+grep -Fx "Create pull request [app-b]: https://bitbucket.example.test/bitbucket/projects/TEAM/repos/app-b/pull-requests?create&sourceBranch=$encoded_branch&targetBranch=refs%2Fheads%2Fdeploy" "$TEST_DIR/run.log" >/dev/null || fail 'HTTPS-derived PR URL wrong'
+for app in a b; do
+  git --git-dir="$MOCK_PR_REPOS/app-$app.git" cat-file -e "$pr_branch:pr/app-$app-new.yaml" || fail 'Link source branch not pushed'
+done
+pr_line=$(grep -n 'Create pull request \[app-a\]' "$TEST_DIR/run.log" | cut -d: -f1)
 next_line=$(grep -n 'Checking out app-b' "$TEST_DIR/run.log" | cut -d: -f1)
 (( pr_line < next_line )) || fail 'Next app started before first PR link'
 [[ $(git --git-dir="$MOCK_PR_REPOS/app-a.git" rev-parse main) == "$pr_base" ]] || fail 'PR mode pushed base branch'
 [[ $(git --git-dir="$MOCK_PR_REPOS/app-b.git" rev-parse deploy) == "$pr_base" ]] || fail 'PR mode changed named base'
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'PR batch leaked temp files'
-# All-missing first app makes no PR, then the second app still gets its PR.
-count_a=$(grep -c '^pr-created app-a$' "$MOCK_LOG")
-count_b=$(grep -c '^pr-created app-b$' "$MOCK_LOG")
-MOCK_MISSING_SECRET=app-a-new run || fail 'Missing first app stopped PRs'
-[[ $(grep -c '^pr-created app-a$' "$MOCK_LOG") == "$count_a" ]] || fail 'Empty app created PR'
-[[ $(grep -c '^pr-created app-b$' "$MOCK_LOG") == $((count_b + 1)) ]] || fail 'Second app did not create PR'
-# A later source failure does not undo the first completed PR.
+# All-missing first app gets no link or branch, but the next app still runs.
+MOCK_MISSING_SECRET=app-a-new run || fail 'Missing first app stopped processing'
+if grep 'Create pull request \[app-a\]' "$TEST_DIR/run.log"; then fail 'Empty app printed a PR link'; fi
+grep 'Create pull request \[app-b\]' "$TEST_DIR/run.log" >/dev/null || fail 'Second app did not get a link'
+[[ $(git --git-dir="$MOCK_PR_REPOS/app-a.git" for-each-ref --format='%(refname)' refs/heads/sealed-secrets/) == "$pr_branch" ]] || fail 'Empty app pushed another branch'
+# A later source failure does not undo the first published branch/link.
 if MOCK_SOURCE_ERROR=app-b-new run; then fail 'Expected source read failure'; fi
-grep 'PR \[app-a\]' "$TEST_DIR/run.log" >/dev/null || fail 'First PR waited for second app'
-[[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Completed PR batch left temporary clones'
-# PR failures retain pushed branch/clone, never continue to the next app or print false links.
-for failure in unauthorized html network; do
-  if MOCK_PR_FAIL=$failure run; then fail 'Expected PR API failure'; fi
-  if grep 'Checking out app-b\|^PR \[' "$TEST_DIR/run.log"; then fail 'Continued after PR failure or printed false link'; fi
-  retained=$(sed -n 's/^Clones retained at: //p' "$TEST_DIR/run.log")
-  [[ -d $retained/app-a/.git ]] || fail 'PR failure lost recovery checkout'
-  [[ $(ls -A "$TEST_DIR/tmp") == "${retained##*/}" ]] || fail 'PR token or Secret files leaked'
-  if grep -F "$BITBUCKET_TOKEN" "$TEST_DIR/run.log"; then fail 'Bitbucket token logged'; fi
-  rm -rf -- "$retained"
-done
+grep 'Create pull request \[app-a\]' "$TEST_DIR/run.log" >/dev/null || fail 'First link waited for second app'
+[[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Completed push left temporary clones'
+# A failed push must not print a link or proceed to the next app.
+printf '#!/bin/sh\nexit 1\n' > "$MOCK_PR_REPOS/app-a.git/hooks/pre-receive"
+chmod +x "$MOCK_PR_REPOS/app-a.git/hooks/pre-receive"
+if run; then fail 'Expected branch push rejection'; fi
+if grep 'Checking out app-b\|^Create pull request' "$TEST_DIR/run.log"; then fail 'Continued after push failure or printed false link'; fi
+retained=$(sed -n 's/^Clones retained at: //p' "$TEST_DIR/run.log")
+[[ -d $retained/app-a/.git ]] || fail 'Push failure lost recovery checkout'
+[[ $(ls -A "$TEST_DIR/tmp") == "${retained##*/}" ]] || fail 'Secret temporary files leaked'
+rm -rf -- "$retained"
+rm "$MOCK_PR_REPOS/app-a.git/hooks/pre-receive"
 # SCP Git URLs and an explicit web base handle different SSH/web hostnames.
 git config --file "$GIT_CONFIG_GLOBAL" --add url."file://$MOCK_PR_REPOS/app-a.git".insteadOf 'git@ssh.example.test:TEAM/app-a.git'
 printf '\nAPPLICATIONS=("app-a|git@ssh.example.test:TEAM/app-a.git")\nBITBUCKET_URL="https://web.example.test/bitbucket"\n' >> "$TEST_DIR/config.conf"
 run || fail 'SCP URL with explicit Bitbucket web base'
-grep -F 'PR [app-a]: https://web.example.test/bitbucket/projects/TEAM/repos/app-a/pull-requests/42' "$TEST_DIR/run.log" >/dev/null || fail 'Bitbucket web override not used'
+grep -F 'Create pull request [app-a]: https://web.example.test/bitbucket/projects/TEAM/repos/app-a/pull-requests?create&sourceBranch=' "$TEST_DIR/run.log" >/dev/null || fail 'Bitbucket web override not used'
 cp "$TEST_DIR/pr.conf" "$TEST_DIR/config.conf"
-# Dry run never clones, requests a PR or reads a Secret.
+# Reserved characters in destination branch names must not split query parameters.
+git --git-dir="$MOCK_PR_REPOS/app-a.git" branch 'release/a&b+#' main
+printf '\nAPPLICATIONS=("app-a|git@ssh.example.test:TEAM/app-a.git|release/a&b+#")\n' >> "$TEST_DIR/config.conf"
+run || fail 'Reserved characters in destination branch'
+grep -F '&targetBranch=refs%2Fheads%2Frelease%2Fa%26b%2B%23' "$TEST_DIR/run.log" >/dev/null || fail 'Target branch URL encoding wrong'
+cp "$TEST_DIR/pr.conf" "$TEST_DIR/config.conf"
+# Dry run never clones or reads a Secret.
 before=$(wc -l < "$MOCK_LOG")
 bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'PR dry run'
 [[ $(wc -l < "$MOCK_LOG") == "$before" && -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'PR dry run made changes'
-printf 'PASS: sequential Bitbucket PRs, printed links, untouched base branches, missing-input skips and recoverable PR failures.\n'
+printf 'PASS: sequential Bitbucket browser links without tokens, encoded branch refs, untouched base branches, missing-input skips and push recovery.\n'
 printf 'All offline tests passed; no real cluster/Harbor/Bitbucket was contacted.\n'
