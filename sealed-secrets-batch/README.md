@@ -1,13 +1,13 @@
 # Sealed Secrets batch
 
-One Bash script to create or replace namespace-wide Bitnami Sealed Secrets and commit the batch to existing Git checkouts, one application per repository. Works with a GitHub or Bitbucket remote. Secret layouts are ordinary `.template` text files.
+One Bash script to create or replace namespace-wide Bitnami Sealed Secrets and commit the batch to Git repositories, one application per repository. Works with a GitHub or Bitbucket remote. Secret layouts are ordinary `.template` text files.
 
 ## Quick start
 
 Requires Bash 3.2+, `oc`, `kubeseal`, Git and standard shell utilities. Use Terminal on macOS or Git Bash on Windows. The target cluster must already have Bitnami Sealed Secrets installed.
 
-1. Clone each application repository and select its destination branch.
-2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|checkout-path` entries, then set `KEY_NAME`, `SECRETS` and `OUTPUT_PATH`. Relative paths are resolved from the config's directory.
+1. Make sure Git can authenticate to your repositories using SSH or your HTTPS credential helper, and that your Git author name/email are configured.
+2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `KEY_NAME`, `SECRETS` and `OUTPUT_PATH`. Relative paths are resolved from the config's directory.
 3. Log in, select the namespace, and supply your values:
 
 ```bash
@@ -20,16 +20,20 @@ bash reseal-secret.sh local.conf
 unset SECRET_VALUE
 ```
 
-The dry run lists destinations without reading or sealing secrets. A normal run renders and validates every entry before copying encrypted files into each application's checkout, creating one commit per changed repository, and pushing each current branch to its own `origin`. Set `PUSH=false` for a local commit only. Each checkout must be clean; with pushing enabled its branch must already exist on origin and have no unpushed commits. Pushes across repositories are sequential, not atomic: a later push can fail after earlier ones succeed; the error identifies the repository to resolve.
+The dry run lists destinations without cloning repositories or reading/sealing secrets. A normal run renders and validates every entry before copying encrypted files into each application's checkout, creating one commit per changed repository, and pushing each current branch to its own `origin`. Set `PUSH=false` for a local commit only. Git URLs are cloned automatically into temporary directories, using the remote default branch unless you specify a branch. Successful pushes clean up the clones. With `PUSH=false`, or if a commit/push fails, the script prints the retained clone directory so you can inspect or push the work. Secret/auth temporary files are cleaned up separately. Pushes across repositories are sequential, not atomic: a later push can fail after earlier ones succeed; the error identifies the repository to resolve.
 
 Nothing is applied to the cluster. Your usual deployment process applies the generated files. Replacement is complete at the generated manifest level; reconciliation of an existing live Secret follows your controller/GitOps configuration.
+
+HTTPS and SSH Git URLs are supported. Keep tokens out of URLs; use your normal Git authentication. A branch specified after the URL must already exist and must be a branch, not a tag. Do not list the same repository under different URL spellings.
+
+Existing local paths still work (`app-name|../checkout`), using the checkout's current branch. Local checkouts must be clean; when pushing, the branch must exist on origin and have no unpushed commits.
 
 ## Two modes
 
 ```bash
 APPLICATIONS=(
-  'app-one|../app-one'
-  'app-two|../app-two'
+  'app-one|git@bitbucket.org:your-team/app-one.git'
+  'app-two|https://github.com/your-team/app-two.git|main'
 )
 KEY_NAME='database-password'
 SECRETS=(
@@ -87,6 +91,6 @@ The controller is the Bitnami component that decrypts Sealed Secrets inside the 
 bash tests/run-tests.sh
 ```
 
-Offline tests use mock `oc`/`kubeseal` commands and real temporary Git repositories. They cover separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/Harbor integration and execution on macOS/Windows have not been verified here.
+Offline tests use mock `oc`/`kubeseal` commands and real temporary Git repositories. They cover Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, batch commits, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/Harbor integration and execution on macOS/Windows have not been verified here.
 
 Keep real secret values out of Git and do not run the script with shell tracing enabled. Encryption is randomized, so resealing unchanged values can still produce a new commit.

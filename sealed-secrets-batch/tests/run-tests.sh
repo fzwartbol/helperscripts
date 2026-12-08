@@ -160,6 +160,65 @@ expect_failure
 grep 'Duplicate application' "$TEST_DIR/run.log" >/dev/null || fail 'Wrong duplicate application failure' 
 unset SECRET_VALUE
 printf 'PASS: configurable keys, separate repositories, repeated relative paths, duplicate app/repo rejection.\n'
+# Git URLs clone automatically; explicit branches do not change the default branch.
+git clone -q --bare "$TEST_DIR/remote.git" "$TEST_DIR/url-a.git"
+git clone -q --bare "$TEST_DIR/remote-b.git" "$TEST_DIR/url-b.git"
+git --git-dir="$TEST_DIR/url-b.git" branch deploy main
+url_b_main=$(git --git-dir="$TEST_DIR/url-b.git" rev-parse main)
+cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
+printf '\nAPPLICATIONS=("app-a|file://%s/url-a.git" "app-b|file://%s/url-b.git|deploy")\nSECRETS=("existing|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\nOUTPUT_PATH="url/{secret}.yaml"\n' "$TEST_DIR" "$TEST_DIR" >> "$TEST_DIR/config.conf"
+cp "$TEST_DIR/config.conf" "$TEST_DIR/url.conf"
+run || fail 'Git URL batch'
+git --git-dir="$TEST_DIR/url-a.git" cat-file -e main:url/app-a-new.yaml || fail 'Default branch output missing'
+git --git-dir="$TEST_DIR/url-b.git" cat-file -e deploy:url/app-b-new.yaml || fail 'Named branch output missing'
+[[ $(git --git-dir="$TEST_DIR/url-b.git" rev-parse main) == "$url_b_main" ]] || fail 'Wrong branch updated'
+[[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Successful clone not cleaned up'
+# Dry run must not contact even a nonexistent repository.
+printf '\nAPPLICATIONS=("app-a|file:///nonexistent/reseal-test.git")\n' >> "$TEST_DIR/config.conf"
+bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'URL dry run cloned repo'
+[[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Dry-run clone directory leaked'
+cp "$TEST_DIR/url.conf" "$TEST_DIR/config.conf"
+# Generation failure in a later app must not publish the earlier app.
+url_a_before=$(git --git-dir="$TEST_DIR/url-a.git" rev-parse main)
+url_b_before=$(git --git-dir="$TEST_DIR/url-b.git" rev-parse deploy)
+export MOCK_MISSING_SECRET=app-b-new
+expect_failure
+unset MOCK_MISSING_SECRET
+[[ $(git --git-dir="$TEST_DIR/url-a.git" rev-parse main) == "$url_a_before" ]] || fail 'Published before batch validation'
+# Missing branch and duplicate URL both fail before publication.
+printf '\nAPPLICATIONS=("app-a|file://%s/url-a.git|missing-branch")\n' "$TEST_DIR" >> "$TEST_DIR/config.conf"
+expect_failure
+cp "$TEST_DIR/url.conf" "$TEST_DIR/config.conf"
+printf '\nAPPLICATIONS=("app-a|file://%s/url-a.git" "app-b|file://%s/url-a.git")\n' "$TEST_DIR" "$TEST_DIR" >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'Each application must use a different repository' "$TEST_DIR/run.log" >/dev/null || fail 'Duplicate URL not detected'
+# Commit-only mode keeps the clones, without changing either remote.
+cp "$TEST_DIR/url.conf" "$TEST_DIR/config.conf"
+printf '\nPUSH=false\nOUTPUT_PATH="review/{secret}.yaml"\n' >> "$TEST_DIR/config.conf"
+run || fail 'URL commit-only mode'
+retained=$(sed -n 's/^Clones retained at: //p' "$TEST_DIR/run.log")
+[[ -d $retained/app-a/.git && -d $retained/app-b/.git ]] || fail 'Commit-only clones not retained'
+[[ $(git --git-dir="$TEST_DIR/url-a.git" rev-parse main) == "$url_a_before" ]] || fail 'Commit-only mode pushed'
+[[ $(git --git-dir="$TEST_DIR/url-b.git" rev-parse deploy) == "$url_b_before" ]] || fail 'Commit-only mode pushed second repo'
+git -C "$retained/app-a" cat-file -e HEAD:review/app-a-new.yaml || fail 'Commit-only output missing'
+rm -rf -- "$retained"
+[[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Secret temp files leaked in commit-only mode'
+# Reject the second push: first push succeeds, second commit stays recoverable.
+cp "$TEST_DIR/url.conf" "$TEST_DIR/config.conf"
+printf '\nOUTPUT_PATH="rejected/{secret}.yaml"\n' >> "$TEST_DIR/config.conf"
+printf '#!/bin/sh\nexit 1\n' > "$TEST_DIR/url-b.git/hooks/pre-receive"
+chmod +x "$TEST_DIR/url-b.git/hooks/pre-receive"
+if run; then fail 'Expected URL push rejection'; fi
+retained=$(sed -n 's/^Clones retained at: //p' "$TEST_DIR/run.log")
+[[ -d $retained/app-b/.git ]] || fail 'Rejected commit clone deleted'
+[[ $(git --git-dir="$TEST_DIR/url-a.git" rev-parse main) != "$url_a_before" ]] || fail 'First URL repo not pushed'
+[[ $(git --git-dir="$TEST_DIR/url-b.git" rev-parse deploy) == "$url_b_before" ]] || fail 'Rejected remote changed'
+[[ $(git -C "$retained/app-b" rev-parse HEAD^) == "$url_b_before" ]] || fail 'Rejected commit parent wrong'
+git -C "$retained/app-b" cat-file -e HEAD:rejected/app-b-new.yaml || fail 'Rejected commit lost'
+rm -rf -- "$retained"
+[[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Secret temp files leaked on push rejection'
+printf 'PASS: Git URLs, default/named branches, batch validation, dry run, clone cleanup, commit-only mode and rejected push recovery.\n'
+
 # Reject a push after adding a new Secret; retain the local commit.
 cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
 printf '\nSECRETS=("existing|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"

@@ -107,8 +107,18 @@ seal_input() {
   printf '%s\n' "$raw" | seal --scope=namespace-wide --allow-empty-data --format=yaml
 }
 
-WORK_DIR=''
-trap '[[ -z $WORK_DIR ]] || rm -rf -- "$WORK_DIR"' EXIT
+WORK_DIR=''; CLONE_DIR=''; KEEP_CLONES=false
+cleanup() {
+  [[ -z $WORK_DIR ]] || rm -rf -- "$WORK_DIR"
+  if [[ -n $CLONE_DIR ]]; then
+    if [[ $KEEP_CLONES == true ]]; then
+      printf 'Clones retained at: %s\n' "$CLONE_DIR" >&2
+    else
+      rm -rf -- "$CLONE_DIR"
+    fi
+  fi
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 check_output() {
@@ -124,9 +134,9 @@ check_output() {
   [[ ! -e $current || -f $current ]] || die "Output is not a regular file: $relative"
 }
 main() {
-  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged
+  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root index staged requested_branch repo_id
   local seen_names='|' seen_paths='|' seen_apps='|'
-  local -a paths=() repositories=() applications=() branches=()
+  local -a paths=() repositories=() applications=() branches=() repo_ids=() clone_options=()
   cd -- "$(dirname -- "$config")"
   source "./$(basename -- "$config")" # Trusted Bash config.
   set +x
@@ -146,27 +156,47 @@ main() {
   fi
   # Expand and process each entry once. Only ciphertext goes into the output directory.
   for entry in "${APPLICATIONS[@]}"; do
-    IFS='|' read -r application repo extra <<< "$entry"
+    IFS='|' read -r application repo requested_branch extra <<< "$entry"
     valid_namespace "$application" || die 'Invalid application name.'
-    [[ -n $repo && -z $extra ]] || die 'Use application|repository-checkout entries.'
-    CHECKOUT=$(cd -- "$repo" && pwd -P)
-    for root in "${repositories[@]+"${repositories[@]}"}"; do
-      [[ $root != "$CHECKOUT" ]] || die 'Each application must use a different repository.'
-    done
+    [[ -n $repo && -z $extra ]] || die 'Use application|git-url|optional-branch entries.'
     [[ $seen_apps != *"|$application|"* ]] || die 'Duplicate application.'
     seen_apps="$seen_apps$application|"
-    branch=''
-    if [[ $dry != --dry-run ]]; then
-      root=$(git -C "$CHECKOUT" rev-parse --show-toplevel)
-      [[ $(cd -- "$root" && pwd -P) == "$CHECKOUT" ]] || die 'Repository path must point to the Git checkout root.'
-      [[ -z $(git -C "$CHECKOUT" status --porcelain --untracked-files=all) ]] || die 'Commit or stash repo changes first.'
-      branch=$(git -C "$CHECKOUT" symbolic-ref --short HEAD)
-      if [[ $PUSH == true ]]; then
-        git -C "$CHECKOUT" fetch origin "refs/heads/$branch"
-        git -C "$CHECKOUT" merge-base --is-ancestor HEAD FETCH_HEAD || die 'Push or resolve existing local commits first.'
-        git -C "$CHECKOUT" merge --ff-only FETCH_HEAD
-      fi
-    fi
+    branch=''; repo_id=$repo
+    case "$repo" in
+      https://*|ssh://*|*@*:*|file://*)
+        if [[ -z $CLONE_DIR ]]; then
+          umask 077
+          CLONE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/reseal-repos.XXXXXXXX")
+        fi
+        CHECKOUT="$CLONE_DIR/$application"
+        if [[ $dry != --dry-run ]]; then
+          clone_options=(--single-branch)
+          if [[ -n $requested_branch ]]; then clone_options+=(--branch="$requested_branch"); fi
+          git clone "${clone_options[@]}" -- "$repo" "$CHECKOUT"
+          branch=$(git -C "$CHECKOUT" symbolic-ref --short HEAD)
+        fi
+        ;;
+      *)
+        [[ -z $requested_branch ]] || die 'For local checkouts, select the branch before running.'
+        CHECKOUT=$(cd -- "$repo" && pwd -P)
+        repo_id=$CHECKOUT
+        if [[ $dry != --dry-run ]]; then
+          root=$(git -C "$CHECKOUT" rev-parse --show-toplevel)
+          [[ $(cd -- "$root" && pwd -P) == "$CHECKOUT" ]] || die 'Repository path must point to the Git checkout root.'
+          [[ -z $(git -C "$CHECKOUT" status --porcelain --untracked-files=all) ]] || die 'Commit or stash repo changes first.'
+          branch=$(git -C "$CHECKOUT" symbolic-ref --short HEAD)
+          if [[ $PUSH == true ]]; then
+            git -C "$CHECKOUT" fetch origin "refs/heads/$branch"
+            git -C "$CHECKOUT" merge-base --is-ancestor HEAD FETCH_HEAD || die 'Push or resolve existing local commits first.'
+            git -C "$CHECKOUT" merge --ff-only FETCH_HEAD
+          fi
+        fi
+        ;;
+    esac
+    for root in "${repo_ids[@]+"${repo_ids[@]}"}"; do
+      [[ $root != "$repo_id" ]] || die 'Each application must use a different repository.'
+    done
+    repo_ids+=("$repo_id")
     repositories+=("$CHECKOUT"); applications+=("$application"); branches+=("$branch")
     seen_paths='|'
     for definition in "${SECRETS[@]}"; do
@@ -205,12 +235,14 @@ main() {
     done
     git --literal-pathspecs -C "$CHECKOUT" add -- "${repo_paths[@]}"
     if git -C "$CHECKOUT" diff --cached --quiet; then printf 'No changes: %s\n' "$application"; continue; fi
+    KEEP_CLONES=true
     git -C "$CHECKOUT" commit -m "${COMMIT_MESSAGE:-Update sealed secrets}"
     if [[ $PUSH == true ]]; then
       git -C "$CHECKOUT" -c push.followTags=false push origin "HEAD:refs/heads/$branch" \
         || die "Push failed for $application. Its local commit is retained; earlier repositories may already be pushed."
     fi
   done
+  if [[ $PUSH == true ]]; then KEEP_CLONES=false; fi
 }
 # One optional config argument; create and replace follow the same path.
 if (( $# > 2 )) || [[ -n ${2:-} && $2 != --dry-run ]]; then
