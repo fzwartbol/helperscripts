@@ -366,6 +366,22 @@ for app in a b; do
   done
 done
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Multi-target temp files leaked'
+# Filename patterns are independent from metadata.name and retain environment directories.
+printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE|Sealer-secret-harbor-pull_{target}.yaml")\n' >> "$TEST_DIR/config.conf"
+run || fail 'Independent output filename'
+for app in a b; do
+  for target in ota prd; do
+    sealed=$(git --git-dir="$TEST_DIR/targets-$app.git" show "main:secrets/Sealer-secret-harbor-pull_$target.yaml")
+    [[ $sealed == *"name: app-$app-api-key"* ]] || fail 'Filename changed metadata.name'
+  done
+done
+# It can also use the Secret name, matching the original environment filename.
+printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE|{secret}_{target}.yaml")\n' >> "$TEST_DIR/config.conf"
+run || fail 'Filename derived from Secret name'
+printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE|../escape.yaml")\n' >> "$TEST_DIR/config.conf"
+expect_failure
+grep 'optional filename must not contain directories' "$TEST_DIR/run.log" >/dev/null || fail 'Unsafe filename not rejected'
+cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
 head_a=$(git --git-dir="$TEST_DIR/targets-a.git" rev-parse main)
 head_b=$(git --git-dir="$TEST_DIR/targets-b.git" rev-parse main)
 # OTA may omit its namespace, but the selected project must be usable as metadata.
@@ -441,6 +457,13 @@ for app in a b; do
   if git --git-dir="$TEST_DIR/copy-$app.git" cat-file -e "main:copy-case/app-$app-harbor-pull_ota.yaml" 2>/dev/null; then fail 'Copy created an OTA file'; fi
   grep "^read-source old-ota-namespace/app-$app-harbor-pull$" "$MOCK_LOG" >/dev/null || fail 'Wrong source namespace'
 done
+printf '\nSECRETS=("copy|{application}-harbor-pull|templates/harbor-pull-secret.template|.dockerconfigjson=HARBOR_AUTH|Sealer-secret-harbor-pull_{target}.yaml")\n' >> "$TEST_DIR/config.conf"
+run || fail 'Harbor copy with independent filename'
+for app in a b; do
+  sealed=$(git --git-dir="$TEST_DIR/copy-$app.git" show main:copy-case/Sealer-secret-harbor-pull_prd.yaml)
+  [[ $sealed == *"name: app-$app-harbor-pull"* ]] || fail 'Custom filename changed copied Secret name'
+done
+cp "$TEST_DIR/harbor-copy.conf" "$TEST_DIR/config.conf"
 # Failures must not publish partial copied credentials.
 copy_before=$(git --git-dir="$TEST_DIR/copy-a.git" rev-parse main)
 export MOCK_SOURCE_ERROR=app-b-harbor-pull
