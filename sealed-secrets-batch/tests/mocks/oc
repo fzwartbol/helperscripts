@@ -4,7 +4,7 @@ source_context=${SOURCE_CONTEXT:-source-context}
 target_context=${MOCK_TARGET_CONTEXT:-target-context}
 source_ns=${MOCK_SOURCE_NAMESPACE:-source-ns}
 if [[ $1 == login ]]; then
-  [[ $# == 2 && ${MOCK_MULTI_TARGETS:-false} == true ]]
+  [[ $# == 3 && $3 == --web && ${MOCK_MULTI_TARGETS:-false} == true ]]
   case "$2" in
     https://api.ota.example.test:6443) context=ota-context ;;
     https://api.prd.example.test:6443) context=prd-context ;;

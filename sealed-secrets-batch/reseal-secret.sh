@@ -214,7 +214,7 @@ main() {
       TARGET_CONTEXT=$cluster # A dry run identifies targets without logging in.
       if [[ $dry != --dry-run ]]; then
         printf 'Logging in to %s: %s\n' "$TARGET" "$cluster" >&2
-        "$OC_BIN" login "$cluster"
+        "$OC_BIN" login "$cluster" --web
         TARGET_CONTEXT=$("$OC_BIN" config current-context)
         [[ -n $TARGET_CONTEXT ]] || die "No login context returned for $TARGET."
       fi

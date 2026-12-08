@@ -8,7 +8,7 @@ Requires Bash 3.2+, `oc`, `curl` (7.55+), Git and standard shell utilities. No l
 
 1. Make sure Git can authenticate to your repositories using SSH or your HTTPS credential helper, and that your Git author name/email are configured.
 2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `HARBOR_REGISTRY`, a private `HARBOR_TEST_IMAGE`, and the cluster URLs/namespaces/output paths in `TARGETS`. Relative paths are resolved from the config's directory.
-3. Supply the Harbor robot account name and token once and run the script. It runs `oc login` for OTA and PRD, using the cluster URLs in the config:
+3. Supply the Harbor robot account name and token once and run the script. It runs `oc login --web` for OTA and PRD, using the cluster URLs in the config:
 
 ```bash
 read -r -p 'Robot account name: ' HARBOR_USERNAME
@@ -58,9 +58,9 @@ For the default `app-one-harbor-pull` Secret, this creates:
 
 Both files contain the same supplied key/value, encrypted separately using each cluster's controller. The templates request cluster-wide scope for `ota` and namespace-wide scope for `prd` using the matching Bitnami annotation. Both files go into one commit per app repository. If either target cannot seal or validate, no generated files are committed or pushed for any app. Configure deployments to select only the file for their environment.
 
-The script calls `oc login` once per configured target and captures the resulting context internally. Complete the normal `oc` authentication prompts if needed; credentials are not stored in this config. Each seal/validation uses the captured context, so logging in to PRD does not redirect OTA output to PRD. No OTA/PRD context exports are needed. PRD uses its configured namespace, which may contain `{application}`. OTA uses its current project only as manifest metadata; its encryption is cluster-wide. Change that manifest namespace in your deployment overlay when deploying elsewhere on OTA. You can optionally specify an OTA metadata namespace explicitly, such as `ota|https://api.ota.example.com:6443|ota|secrets/{secret}_ota.yaml`.
+The script calls `oc login --web` once per configured target and captures the resulting context internally. Complete the SSO login in your browser when prompted; credentials are not stored in this config. Each seal/validation uses the captured context, so logging in to PRD does not redirect OTA output to PRD. No OTA/PRD context exports are needed. PRD uses its configured namespace, which may contain `{application}`. OTA uses its current project only as manifest metadata; its encryption is cluster-wide. Change that manifest namespace in your deployment overlay when deploying elsewhere on OTA. You can optionally specify an OTA metadata namespace explicitly, such as `ota|https://api.ota.example.com:6443|ota|secrets/{secret}_ota.yaml`.
 
-To process just one environment, keep only its entry in `TARGETS`. For the earlier current-project workflow, set `TARGETS=()`, `OUTPUT_PATH='overlays/{namespace}/secrets/{secret}.yaml'`, and `SEALED_SECRETS_WEB_URL` to that cluster's web GUI URL, then use `oc login` and `oc project` before running.
+To process just one environment, keep only its entry in `TARGETS`. For the earlier current-project workflow, set `TARGETS=()`, `OUTPUT_PATH='overlays/{namespace}/secrets/{secret}.yaml'`, and `SEALED_SECRETS_WEB_URL` to that cluster's web GUI URL, then use `oc login --web` and `oc project` before running.
 
 ## Two modes
 
@@ -99,7 +99,7 @@ Names and paths support `{application}`, `{namespace}`, `{secret}` and `{target}
 Change the relevant mode to `existing`, then save the source login before running the script:
 
 ```bash
-oc login https://api.source.example.com:6443
+oc login https://api.source.example.com:6443 --web
 oc project source-namespace
 export SOURCE_CONTEXT="$(oc config current-context)"
 export SOURCE_NAMESPACE="$(oc project -q)"
