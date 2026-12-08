@@ -1,6 +1,6 @@
 # Sealed Secrets batch
 
-One Bash script to create or replace Bitnami Sealed Secrets (OTA cluster-wide, PRD strict) and push a review branch in each application repository, one app at a time. It prints a **Create pull request** browser link for company Bitbucket Server/Data Center; GitHub and Bitbucket Cloud remotes still support direct pushes with `CREATE_PR=false`. The default config creates Harbor robot pull secrets. Secret layouts are ordinary `.template` text files.
+One Bash script to create or replace Bitnami Sealed Secrets (OTA cluster-wide, PRD strict) and push a review branch in each application repository, one app at a time. Use the PR link printed by your Git server after the push. The script does not generate an additional URL. The default config creates Harbor robot pull secrets. Secret layouts are ordinary `.template` text files.
 
 `ENVIRONMENTS` defines the clusters: in `copy` mode OTA is the source and PRD is the destination; in `override` mode both receive generated files. If you have an older config, rename `TARGETS` to `ENVIRONMENTS`.
 
@@ -10,22 +10,18 @@ Requires Bash 3.2+, `oc`, `curl` (7.55+), Git and standard shell utilities. No l
 
 1. Make sure Git can authenticate to your repositories using SSH or your HTTPS credential helper, and that your Git author name/email are configured.
 2. Copy `reseal-config.conf` to `local.conf`. Set `APPLICATIONS` to `app-name|git-url` entries (optionally append `|branch`), then set `HARBOR_REGISTRY`, a private `HARBOR_TEST_IMAGE`, and the cluster URLs/namespaces/output paths in `ENVIRONMENTS`. Relative paths are resolved from the config's directory.
-3. Supply the Harbor robot account name/token locally, then run the script. Your existing Git authentication is enough; no Bitbucket API token is needed. It runs `oc login --web` for OTA and PRD, using the cluster URLs in the config:
+3. Run the script; in override mode it prompts once for any missing Harbor robot username and token/password (hidden input). You can also supply them in your private config or environment. Your existing Git authentication is enough; no Bitbucket API token is needed. It runs `oc login --web` for OTA and PRD, using the cluster URLs in the config:
 
 ```bash
-read -r -p 'Robot account name: ' HARBOR_USERNAME
-read -rs -p 'Robot token: ' HARBOR_TOKEN; printf '\n'
-export HARBOR_USERNAME HARBOR_TOKEN
 bash reseal-secret.sh local.conf --dry-run
 bash reseal-secret.sh local.conf
-unset HARBOR_USERNAME HARBOR_TOKEN
 ```
 
-The dry run lists destinations without logging in, cloning repositories, or reading/sealing secrets. A normal run completes one application at a time: clone, generate and check that app's files, commit on a new `sealed-secrets/...` branch, push, and print a **Create pull request** link before starting the next app. Open the link using your existing company browser login, review the preselected source/destination branches, and submit the PR yourself. After every link, the script pauses: press Enter to continue after reviewing/creating the PR, or type `q` to stop. Closing stdin also stops the run, including in noninteractive shells. Set `PAUSE_AFTER_PR=false` for an unattended batch. The script does not create, merge or check the status of PRs. A later error stops the run, but earlier pushed branches and links remain usable.
+The dry run lists destinations without logging in, cloning repositories, or reading/sealing secrets. A normal run completes one application at a time: clone, generate and check that app's files, commit on a new `sealed-secrets/...` branch, push, and show the Git server output before starting the next app. Use its `remote:` PR link; no second link is generated. Open the link using your existing company browser login, check the source/destination branches, and submit the PR yourself. After each review-branch push, the script pauses: press Enter to continue after reviewing/creating the PR, or type `q` to stop. Closing stdin also stops the run, including in noninteractive shells. Set `PAUSE_AFTER_PR=false` for an unattended batch. The script does not create, merge or check the status of PRs. A later error stops the run, but earlier pushed branches and links remain usable.
 
 Git URLs are cloned automatically into temporary directories. The optional third `APPLICATIONS` field is the PR destination branch; otherwise the remote default branch is used. Checkout and cleanup locations are printed. Successful pushes clean up their temporary clones at the end; `PUSH=false` keeps local commits without pushing or printing PR links. Commit or push failures retain the checkout for recovery. Secret/auth temporary files are always cleaned up separately.
 
-`CREATE_PR=true` remains the config name for this review-branch workflow; it now prints a creation link instead of calling the Bitbucket API. The script derives the Bitbucket host, project key and repo slug from each configured Git URL, such as `ssh://git@bitbucket.company.nl:7999/TEAM/app-one.git`, `git@bitbucket.company.nl:TEAM/app-one.git`, or `https://bitbucket.company.nl/scm/TEAM/app-one.git`. SSH URLs default to HTTPS on port 443 for browser links. Set `BITBUCKET_URL='https://bitbucket.company.nl/bitbucket'` only when the web hostname, port or path differs. `BITBUCKET_TOKEN` and `BITBUCKET_CA_FILE` are no longer used and can be removed from older configs. For direct-to-branch pushes, explicitly set `CREATE_PR=false`.
+`CREATE_PR=true` keeps changes on a review branch instead of pushing directly to the destination branch. The script does not call the Bitbucket API or derive a web URL from the Git hostname. `BITBUCKET_URL`, `BITBUCKET_TOKEN` and `BITBUCKET_CA_FILE` are unused and can be removed from older configs. For direct-to-branch pushes, explicitly set `CREATE_PR=false`. If the server does not print a PR link, open the repository in your browser and select the pushed `sealed-secrets/...` branch.
 
 Nothing is applied to the cluster. Your usual deployment process applies the generated files. Replacement is complete at the generated manifest level; reconciliation of an existing live Secret follows your controller/GitOps configuration.
 
@@ -124,15 +120,16 @@ For configurations without an OTA environment, advanced usage can still supply `
 
 ## Harbor robot pull secret
 
-The Harbor entry is enabled by default. Set the registry hostname and a private test image for each application, then supply the robot account name and token:
+The Harbor entry is enabled by default. Set the registry hostname and a private test image for each application. In `override` mode, missing credentials are prompted once before login/rendering begins; token input is hidden. `copy` mode uses the source Secret and never asks for new Harbor credentials. Supplying a complete `HARBOR_AUTH` also skips the prompts. Dry runs never prompt.
+
+Alternatively, set these in your private local config (single quotes preserve `$` in robot names):
 
 ```bash
-read -r -p 'Robot account name: ' HARBOR_USERNAME
-read -rs -p 'Robot token: ' HARBOR_TOKEN; printf '\n'
-export HARBOR_USERNAME HARBOR_TOKEN
-bash reseal-secret.sh local.conf
-unset HARBOR_USERNAME HARBOR_TOKEN
+HARBOR_USERNAME='robot$project+pull'
+HARBOR_TOKEN='your-robot-token'
 ```
+
+Environment variables also work. Do not commit real credentials. Without interactive input, supply the values in config/environment; otherwise the script exits with a credential-specific error.
 
 The token acts as the robot's password in registry authentication; the robot username is still required. `harbor-auth.template` defines the Docker auth JSON, and `harbor-pull-secret.template` defines the Secret. You can instead supply a complete Docker auth JSON string in `HARBOR_AUTH`.
 
@@ -171,8 +168,7 @@ API reference: [Bakito v3.3.2](https://github.com/bakito/sealed-secrets-web/tree
 bash tests/run-tests.sh
 ```
 
-Offline tests use mock `oc`/`curl` commands and real temporary Git repositories. They cover bearer authentication, per-cluster web routes, rejected HTTP/SSO responses, validation and output checks, OTA cluster-wide annotations and annotation-free PRD strict sealing, optional OTA manifest namespaces, automatic environment login, one login per cluster across multiple apps, underscore output names, shared input values, per-environment namespaces and cluster selection, validation failures across environments, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, sequential review branches, encoded browser links, Enter/quit/EOF review pauses and push failure recovery, missing-secret skips, replacement and copy modes, namespace selection, robot authentication checks, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/web API/Harbor/Bitbucket integration and execution on macOS/Windows have not been verified here.
+Offline tests use mock `oc`/`curl` commands and real temporary Git repositories. They cover bearer authentication, per-cluster web routes, rejected HTTP/SSO responses, validation and output checks, OTA cluster-wide annotations and annotation-free PRD strict sealing, optional OTA manifest namespaces, automatic environment login, one login per cluster across multiple apps, underscore output names, shared input values, per-environment namespaces and cluster selection, validation failures across environments, Git URL cloning, branch selection, retained commits on push failure, separate app repositories, configurable keys, sequential review branches, Git-provided PR links without duplicates, Enter/quit/EOF review pauses and push failure recovery, missing-secret skips, replacement and copy modes, namespace selection, robot authentication checks, one-time credential prompts, config/environment inputs, validation failures and unsafe output paths. No real credentials are included. Live OpenShift/web API/Harbor/Bitbucket integration and execution on macOS/Windows have not been verified here.
 
 Keep real secret values out of Git and do not run the script with shell tracing enabled. Encryption is randomized, so resealing unchanged values can still produce a new commit.
 
-Bitbucket browser URL reference: [CreatePullRequest navigation builder](https://docs.atlassian.com/bitbucket-server/javadoc/9.4.3/api/com/atlassian/bitbucket/nav/NavBuilder.CreatePullRequest.html).

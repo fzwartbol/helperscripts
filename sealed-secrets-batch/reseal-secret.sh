@@ -81,7 +81,7 @@ validate_sealed() {
 # Inspect a local Secret using oc's JSONPath printer; nothing is applied.
 secret_field() {
   target_oc create --dry-run=client --validate=false -f - -o "jsonpath=$1" "${@:2}" 2>/dev/null \
-    || die 'Cannot read Secret field. Check the template and key mappings.'
+    || die "Cannot read Secret field $1. Check the template, key mappings and cluster access."
 }
 read_source() {
   local name=$1 application=$2 source_namespace
@@ -95,7 +95,7 @@ render_template() {
   local mode=$1 name=$2 application=$3 template=$4 bindings=$5
   local content raw=${6:-} binding key variable placeholder value escaped
   local -a pairs
-  content=$(cat "$template")
+  content=$(cat "$template") || return
   content=${content//\{\{SECRET_NAME\}\}/$name}
   content=${content//\{\{NAMESPACE\}\}/$NAMESPACE}
   content=${content//\{\{APPLICATION\}\}/$application}
@@ -109,17 +109,30 @@ render_template() {
     [[ $content == *"$placeholder"* ]] || die "Unused or duplicate mapping: $binding"
     if [[ $mode == copy ]]; then
       escaped=${key//./\\.}
-      value=$(printf '%s' "$raw" | secret_field "{.data.$escaped}" --allow-missing-template-keys=false)
+      value=$(printf '%s' "$raw" | secret_field "{.data.$escaped}" --allow-missing-template-keys=false) || return
     elif [[ $variable == HARBOR_AUTH && -z ${HARBOR_AUTH:-} ]]; then
-      value=$(harbor_auth | b64)
+      value=$(harbor_auth | b64) || return
     else
       [[ -n ${!variable:-} ]] || die "Set environment variable $variable."
-      value=$(printf '%s' "${!variable}" | b64)
+      value=$(printf '%s' "${!variable}" | b64) || return
     fi
     content=${content//"$placeholder"/$value}
   done
   [[ $content != *'{{'* ]] || die "Unresolved placeholder in $template."
   printf '%s\n' "$content"
+}
+prompt_harbor_credentials() {
+  if [[ -z ${HARBOR_USERNAME:-} ]]; then
+    printf 'Harbor robot username: ' >&2
+    IFS= read -r HARBOR_USERNAME || die 'Cannot read Harbor username. Set HARBOR_USERNAME in your local config or environment.'
+  fi
+  [[ -n $HARBOR_USERNAME ]] || die 'Harbor username cannot be empty.'
+  if [[ -z ${HARBOR_TOKEN:-} ]]; then
+    printf 'Harbor robot token/password (hidden): ' >&2
+    IFS= read -rs HARBOR_TOKEN || die 'Cannot read Harbor token. Set HARBOR_TOKEN in your local config or environment.'
+    printf '\n' >&2
+  fi
+  [[ -n $HARBOR_TOKEN ]] || die 'Harbor token cannot be empty.'
 }
 harbor_auth() {
   local content auth
@@ -127,8 +140,8 @@ harbor_auth() {
   : "${HARBOR_USERNAME:?Set HARBOR_USERNAME}" "${HARBOR_TOKEN:?Set HARBOR_TOKEN}"
   [[ $HARBOR_USERNAME != *:* ]] || die 'Robot username cannot contain a colon.'
   [[ $HARBOR_USERNAME$HARBOR_TOKEN != *$'\n'* && $HARBOR_USERNAME$HARBOR_TOKEN != *$'\r'* ]] || die 'Harbor credentials must be single-line.'
-  auth=$(printf '%s:%s' "$HARBOR_USERNAME" "$HARBOR_TOKEN" | b64)
-  content=$(cat "$HARBOR_AUTH_TEMPLATE")
+  auth=$(printf '%s:%s' "$HARBOR_USERNAME" "$HARBOR_TOKEN" | b64) || return
+  content=$(cat "$HARBOR_AUTH_TEMPLATE") || return
   content=${content//\{\{REGISTRY\}\}/$HARBOR_REGISTRY}
   content=${content//\{\{ROBOT_AUTH_BASE64\}\}/$auth}
   [[ $content != *'{{'* ]] || die 'Unresolved Harbor auth placeholder.'
@@ -166,42 +179,6 @@ seal_input() {
   printf '%s\n' "$raw" | web_api kubeseal
 }
 
-# Company Bitbucket (Server/Data Center): derive browser links from the Git URL.
-bitbucket_repository() {
-  local remote=$1 host path prefix=''
-  case "$remote" in
-    https://*)
-      path=${remote#https://}; host=${path%%/*}; path=${path#*/}
-      [[ $path == scm/* || $path == */scm/* ]] || die 'Expected a Bitbucket HTTPS clone URL containing /scm/.'
-      if [[ $path == */scm/* ]]; then prefix=/${path%/scm/*}; fi
-      path=${path##*scm/}
-      ;;
-    ssh://*) path=${remote#ssh://}; host=${path%%/*}; path=${path#*/}; host=${host##*@}; host=${host%%:*} ;;
-    *@*:*) host=${remote%%:*}; host=${host##*@}; path=${remote#*:} ;;
-    *) die 'PR links require a company Bitbucket Git URL.' ;;
-  esac
-  host=${host##*@}
-  [[ $host != bitbucket.org && $host != github.com ]] || die 'PR links support company Bitbucket Server/Data Center.'
-  BB_BASE=${BITBUCKET_URL:-https://$host$prefix}; BB_BASE=${BB_BASE%/}
-  [[ $BB_BASE == https://?* && $BB_BASE != *'@'* && $BB_BASE != *'?'* && $BB_BASE != *'#'* && ! $BB_BASE =~ [[:space:]] ]] || die 'Use an HTTPS BITBUCKET_URL without credentials or query parameters.'
-  BB_PROJECT=${path%%/*}; BB_REPO=${path#*/}; BB_REPO=${BB_REPO%.git}
-  [[ $path == */* && $BB_PROJECT =~ ^[A-Za-z0-9_~-]+$ && $BB_REPO =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die 'Cannot read Bitbucket project/repository from Git URL.'
-}
-# Encode branch refs as query values without extra dependencies.
-url_encode() {
-  local LC_ALL=C value=$1 char i
-  for ((i=0; i<${#value}; i++)); do
-    char=${value:i:1}
-    case "$char" in
-      [a-zA-Z0-9.~_-]) printf '%s' "$char" ;;
-      *) printf '%%%02X' "'$char" ;;
-    esac
-  done
-}
-print_pr_link() {
-  printf 'Create pull request [%s]: %s/projects/%s/repos/%s/pull-requests?create&sourceBranch=%s&targetBranch=%s\n' \
-    "$1" "$BB_BASE" "$BB_PROJECT" "$BB_REPO" "$(url_encode "refs/heads/$3")" "$(url_encode "refs/heads/$2")"
-}
 pause_for_review() {
   local reply
   printf 'Review/create this PR in your browser. Press Enter to continue, or type q to stop: ' >&2
@@ -237,7 +214,7 @@ check_output() {
   [[ ! -e $current || -f $current ]] || die "Output is not a regular file: $relative"
 }
 main() {
-  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root staged requested_branch repo_id environment_definition environment_output identity cluster web_url source_secret base_branch pr_branch
+  local config=$1 dry=${2:-} application entry repo definition mode name template bindings extra relative branch root staged requested_branch repo_id environment_definition environment_output identity cluster web_url source_secret raw_secret pr_branch
   local ota_context='' ota_namespace='' has_destination=false
   local seen_names='|' seen_paths='|' seen_apps='|'
   local -a paths=() repo_ids=() clone_options=() resolved_environments=()
@@ -263,6 +240,16 @@ main() {
   [[ $CREATE_PR == true || $CREATE_PR == false ]] || die 'CREATE_PR must be true or false.'
   [[ $PAUSE_AFTER_PR == true || $PAUSE_AFTER_PR == false ]] || die 'PAUSE_AFTER_PR must be true or false.'
   pr_branch="sealed-secrets/$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM"
+  # Prompt once in the main shell, before any render pipeline can consume stdin.
+  if [[ $dry != --dry-run && -z ${HARBOR_AUTH:-} ]]; then
+    for definition in "${SECRETS[@]}"; do
+      IFS='|' read -r mode name template bindings extra <<< "$definition"
+      if [[ $mode == override && " $bindings " == *'=HARBOR_AUTH '* ]]; then
+        prompt_harbor_credentials
+        break
+      fi
+    done
+  fi
   # Without ENVIRONMENTS, keep the single currently selected cluster/project workflow.
   if [[ -z ${ENVIRONMENTS[*]:-} ]]; then
     TARGET_CONTEXT=$("$OC_BIN" config current-context)
@@ -374,13 +361,6 @@ main() {
       [[ $root != "$repo_id" ]] || die 'Each application must use a different repository.'
     done
     repo_ids+=("$repo_id")
-    if [[ $CREATE_PR == true && $PUSH == true ]]; then
-      if [[ $dry == --dry-run && $repo != /* && ( $repo == *://* || $repo == *@*:* ) ]]; then
-        bitbucket_repository "$repo"
-      else
-        bitbucket_repository "$(git -C "$CHECKOUT" config --get remote.origin.url)"
-      fi
-    fi
     paths=()
     seen_paths='|'
     for environment_definition in "${resolved_environments[@]}"; do
@@ -422,8 +402,8 @@ main() {
         fi
         paths+=("$application/$relative")
         mkdir -p -- "$WORK_DIR/output/$application/$(dirname -- "$relative")"
-        render_template "$mode" "$name" "$application" "$template" "$bindings" "$source_secret" \
-          | seal_input "$name" "$application" > "$WORK_DIR/output/$application/$relative"
+        raw_secret=$(render_template "$mode" "$name" "$application" "$template" "$bindings" "$source_secret")
+        printf '%s\n' "$raw_secret" | seal_input "$name" "$application" > "$WORK_DIR/output/$application/$relative"
         [[ -s $WORK_DIR/output/$application/$relative ]] || die 'Web API returned empty output.'
         validate_sealed "$WORK_DIR/output/$application/$relative" "$name"
       done
@@ -443,7 +423,6 @@ main() {
     git --literal-pathspecs -C "$CHECKOUT" add -- "${repo_paths[@]}"
     if git -C "$CHECKOUT" diff --cached --quiet; then printf 'No changes: %s\n' "$application"; continue; fi
     KEEP_CLONES=true
-    base_branch=$branch
     if [[ $CREATE_PR == true && $PUSH == true ]]; then
       branch=$pr_branch
       git -C "$CHECKOUT" checkout -b "$branch"
@@ -452,7 +431,6 @@ main() {
     if [[ $PUSH == true ]]; then
       git -C "$CHECKOUT" -c push.followTags=false push origin "HEAD:refs/heads/$branch" \
         || die "Push failed for $application. Its local commit is retained; earlier repositories may already be pushed."
-      if [[ $CREATE_PR == true ]]; then print_pr_link "$application" "$base_branch" "$branch"; fi
       KEEP_CLONES=false
       if [[ $CREATE_PR == true && $PAUSE_AFTER_PR == true ]]; then
         if ! pause_for_review; then
