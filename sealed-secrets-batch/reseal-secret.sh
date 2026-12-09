@@ -212,7 +212,7 @@ check_output() {
 }
 main() {
   local config=$1 dry=${2:-} application entry repo definition mode name template bindings filename extra relative branch root staged requested_branch repo_id environment_definition environment_output identity cluster web_url source_secret raw_secret pr_branch
-  local ota_context='' ota_namespace='' has_destination=false
+  local ota_context='' ota_namespace='' has_destination=false omit_namespace=false
   local seen_names='|' seen_paths='|' seen_apps='|'
   local -a paths=() repo_ids=() clone_options=() resolved_environments=()
   cd -- "$(dirname -- "$config")"
@@ -253,7 +253,7 @@ main() {
     NAMESPACE=$(target_oc project -q)
     valid_namespace "$NAMESPACE" || die 'Run oc project NAMESPACE first.'
     : "${SEALED_SECRETS_WEB_URL:?Set SEALED_SECRETS_WEB_URL for the current-project workflow.}"
-    resolved_environments=("current|$TARGET_CONTEXT|$NAMESPACE|$OUTPUT_PATH|$SEALED_SECRETS_WEB_URL")
+    resolved_environments=("current|$TARGET_CONTEXT|$NAMESPACE|$OUTPUT_PATH|$SEALED_SECRETS_WEB_URL|false")
   else
     # Log in once per environment, before processing apps; retain the resulting contexts.
     for environment_definition in "${ENVIRONMENTS[@]}"; do
@@ -283,7 +283,9 @@ main() {
         [[ -n $TARGET_CONTEXT ]] || die "No login context returned for $TARGET."
         if [[ -n $NAMESPACE && $NAMESPACE != *'{application}'* ]]; then select_project; fi
       fi
+      omit_namespace=false
       if [[ $TARGET == ota && -z $NAMESPACE ]]; then
+        omit_namespace=true
         NAMESPACE=ota # Dry-run placeholder; the real run uses the OTA login's project.
         if [[ $dry != --dry-run ]]; then NAMESPACE=$(target_oc project -q); fi
         valid_namespace "$NAMESPACE" || die 'OTA has no selected project. Add a manifest namespace to its environment entry.'
@@ -293,7 +295,7 @@ main() {
       else
         has_destination=true
       fi
-      resolved_environments+=("$TARGET|$TARGET_CONTEXT|$NAMESPACE|$environment_output|$web_url")
+      resolved_environments+=("$TARGET|$TARGET_CONTEXT|$NAMESPACE|$environment_output|$web_url|$omit_namespace")
     done
   fi
   # In copy mode the configured OTA environment is the source; other environments receive it.
@@ -361,7 +363,7 @@ main() {
     paths=()
     seen_paths='|'
     for environment_definition in "${resolved_environments[@]}"; do
-      IFS='|' read -r TARGET TARGET_CONTEXT NAMESPACE environment_output WEB_URL extra <<< "$environment_definition"
+      IFS='|' read -r TARGET TARGET_CONTEXT NAMESPACE environment_output WEB_URL omit_namespace extra <<< "$environment_definition"
       valid_namespace "$TARGET" || die 'Invalid environment name.'
       WEB_URL=${WEB_URL%/}
       [[ $WEB_URL == https://?* && $WEB_URL != *'@'* && $WEB_URL != *'?'* && $WEB_URL != *'#'* && -z $extra ]] || die 'Use an HTTPS web GUI base URL without credentials or query parameters.'
@@ -408,6 +410,13 @@ main() {
         printf '%s\n' "$raw_secret" | seal_input "$name" "$application" > "$WORK_DIR/output/$application/$relative"
         [[ -s $WORK_DIR/output/$application/$relative ]] || die 'Web API returned empty output.'
         validate_sealed "$WORK_DIR/output/$application/$relative" "$name"
+        if [[ $TARGET == ota && $omit_namespace == true ]]; then
+          # Already sealed and validated cluster-wide; omit deployment namespaces only.
+          target_oc patch --local --type=merge -f "$WORK_DIR/output/$application/$relative" \
+            -p '{"metadata":{"namespace":null},"spec":{"template":{"metadata":{"namespace":null}}}}' \
+            -o yaml > "$WORK_DIR/without-namespace.yaml"
+          mv -- "$WORK_DIR/without-namespace.yaml" "$WORK_DIR/output/$application/$relative"
+        fi
       done
     done
     [[ $dry != --dry-run ]] || continue

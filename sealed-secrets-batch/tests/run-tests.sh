@@ -360,12 +360,24 @@ for app in a b; do
       [[ $sealed != *'sealedsecrets.bitnami.com/cluster-wide:'* ]] || fail 'PRD must be strict'
     fi
     [[ $sealed != *'sealedsecrets.bitnami.com/namespace-wide:'* ]] || fail 'Unexpected namespace-wide annotation'
-    [[ $sealed == *"namespace: $expected_ns"* ]] || fail 'Wrong target namespace'
+    if [[ $target == ota ]]; then
+      [[ $sealed != *"namespace: $expected_ns"* ]] || fail 'OTA must omit both metadata namespaces when unconfigured'
+      [[ $sealed == *'namespace: MOCK_ENCRYPTED_NAMESPACE_KEY'* ]] || fail 'Encrypted key named namespace was removed'
+    else
+      [[ $sealed == *"namespace: $expected_ns"* ]] || fail 'Wrong target namespace'
+    fi
     [[ $sealed == *"MOCK_${target}-context_${expected_ns}"* ]] || fail 'Wrong sealing cluster'
     grep "^validate-context $target-context/$expected_ns$" "$MOCK_LOG" >/dev/null || fail 'Wrong validation cluster'
   done
 done
 [[ -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'Multi-target temp files leaked'
+# An explicitly empty OTA namespace (||) behaves like the three-field shorthand.
+printf '\nENVIRONMENTS=("ota|https://api.ota.example.test:6443||secrets/{secret}_ota.yaml" "prd|https://api.prd.example.test:6443|{application}-prd|secrets/{secret}_prd.yaml")\n' >> "$TEST_DIR/config.conf"
+MOCK_MISSING_SECRET=all run || fail 'Empty OTA namespace override without source Secrets'
+for app in a b; do
+  sealed=$(git --git-dir="$TEST_DIR/targets-$app.git" show "main:secrets/app-$app-api-key_ota.yaml")
+  [[ $sealed != *'namespace: ota-selected'* && $sealed == *'cluster-wide:'* ]] || fail 'Empty OTA namespace leaked logged-in project'
+done
 # Filename patterns are independent from metadata.name and retain environment directories.
 printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE|Sealer-secret-harbor-pull_{target}.yaml")\n' >> "$TEST_DIR/config.conf"
 run || fail 'Independent output filename'
@@ -384,6 +396,9 @@ grep 'optional filename must not contain directories' "$TEST_DIR/run.log" >/dev/
 cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
 head_a=$(git --git-dir="$TEST_DIR/targets-a.git" rev-parse main)
 head_b=$(git --git-dir="$TEST_DIR/targets-b.git" rev-parse main)
+# A local output patch failure must prevent publication.
+MOCK_PATCH_FAIL=true expect_failure
+[[ $(git --git-dir="$TEST_DIR/targets-a.git" rev-parse main) == "$head_a" ]] || fail 'Patch failure published output'
 # OTA may omit its namespace, but the selected project must be usable as metadata.
 export MOCK_OTA_PROJECT=''
 expect_failure
