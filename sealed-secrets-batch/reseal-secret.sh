@@ -236,7 +236,7 @@ main() {
   need curl git base64 tr
   [[ $CREATE_PR == true || $CREATE_PR == false ]] || die 'CREATE_PR must be true or false.'
   [[ $PAUSE_AFTER_PR == true || $PAUSE_AFTER_PR == false ]] || die 'PAUSE_AFTER_PR must be true or false.'
-  pr_branch="feature/sealed-secret-$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM"
+  printf -v pr_branch 'feature/sealed-secret-%06x' "$(((RANDOM << 9) | RANDOM))"
   # Prompt once in the main shell, before any render pipeline can consume stdin.
   if [[ $dry != --dry-run && -z ${HARBOR_AUTH:-} ]]; then
     for definition in "${SECRETS[@]}"; do
