@@ -529,7 +529,7 @@ unset BITBUCKET_TOKEN
 mkdir "$MOCK_PR_REPOS"
 for app in a b; do
   git clone -q --bare "$TEST_DIR/remote-b.git" "$MOCK_PR_REPOS/app-$app.git"
-  printf '#!/usr/bin/env bash\nwhile read -r old new ref; do\n  case "$ref" in refs/heads/sealed-secrets/*) printf "Create pull request: https://review.example.test/%s?branch=%%s\\n" "$ref" ;; esac\ndone\n' "app-$app" > "$MOCK_PR_REPOS/app-$app.git/hooks/post-receive"
+  printf '#!/usr/bin/env bash\nwhile read -r old new ref; do\n  case "$ref" in refs/heads/feature/sealed-secret-*) printf "Create pull request: https://review.example.test/%s?branch=%%s\\n" "$ref" ;; esac\ndone\n' "app-$app" > "$MOCK_PR_REPOS/app-$app.git/hooks/post-receive"
   chmod +x "$MOCK_PR_REPOS/app-$app.git/hooks/post-receive"
 done
 git --git-dir="$MOCK_PR_REPOS/app-b.git" branch deploy main
@@ -540,8 +540,8 @@ cp "$TEST_DIR/original.conf" "$TEST_DIR/config.conf"
 printf '\nCREATE_PR=true\nAPPLICATIONS=("app-a|ssh://git@bitbucket.example.test:7999/TEAM/app-a.git" "app-b|https://bitbucket.example.test/bitbucket/scm/TEAM/app-b.git|deploy")\nSECRETS=("copy|{application}-new|templates/sealed-secret.template|api-key=SECRET_VALUE")\nOUTPUT_PATH="pr/{secret}.yaml"\n' >> "$TEST_DIR/config.conf"
 cp "$TEST_DIR/config.conf" "$TEST_DIR/pr.conf"
 run || fail 'Sequential Bitbucket branch batch'
-pr_branch=$(git --git-dir="$MOCK_PR_REPOS/app-a.git" for-each-ref --format='%(refname)' refs/heads/sealed-secrets/)
-[[ -n $pr_branch && $pr_branch != *$'\n'* ]] || fail 'Expected one published branch'
+pr_branch=$(git --git-dir="$MOCK_PR_REPOS/app-a.git" for-each-ref --format='%(refname)' 'refs/heads/feature/sealed-secret-*')
+[[ $pr_branch =~ ^refs/heads/feature/sealed-secret-[0-9]{14}-[0-9]+-[0-9]+$ ]] || fail 'Expected one feature/sealed-secret branch'
 grep 'remote:.*Create pull request: https://review.example.test/app-a' "$TEST_DIR/run.log" >/dev/null || fail 'First remote PR link missing'
 grep 'remote:.*Create pull request: https://review.example.test/app-b' "$TEST_DIR/run.log" >/dev/null || fail 'Second remote PR link missing'
 if grep '^Create pull request' "$TEST_DIR/run.log"; then fail 'Script generated a duplicate link'; fi
@@ -558,7 +558,7 @@ next_line=$(grep -n 'Checking out app-b' "$TEST_DIR/run.log" | cut -d: -f1)
 MOCK_MISSING_SECRET=app-a-new run || fail 'Missing first app stopped processing'
 if grep 'remote:.*Create pull request: https://review.example.test/app-a' "$TEST_DIR/run.log"; then fail 'Empty app printed a PR link'; fi
 grep 'remote:.*Create pull request: https://review.example.test/app-b' "$TEST_DIR/run.log" >/dev/null || fail 'Second app did not get a link'
-[[ $(git --git-dir="$MOCK_PR_REPOS/app-a.git" for-each-ref --format='%(refname)' refs/heads/sealed-secrets/) == "$pr_branch" ]] || fail 'Empty app pushed another branch'
+[[ $(git --git-dir="$MOCK_PR_REPOS/app-a.git" for-each-ref --format='%(refname)' 'refs/heads/feature/sealed-secret-*') == "$pr_branch" ]] || fail 'Empty app pushed another branch'
 # A later source failure does not undo the first published branch/link.
 if MOCK_SOURCE_ERROR=app-b-new run; then fail 'Expected source read failure'; fi
 grep 'remote:.*Create pull request: https://review.example.test/app-a' "$TEST_DIR/run.log" >/dev/null || fail 'First link waited for second app'
