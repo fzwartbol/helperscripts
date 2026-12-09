@@ -541,7 +541,7 @@ printf '\nCREATE_PR=true\nAPPLICATIONS=("app-a|ssh://git@bitbucket.example.test:
 cp "$TEST_DIR/config.conf" "$TEST_DIR/pr.conf"
 run || fail 'Sequential Bitbucket branch batch'
 pr_branch=$(git --git-dir="$MOCK_PR_REPOS/app-a.git" for-each-ref --format='%(refname)' 'refs/heads/feature/sealed-secret-*')
-[[ $pr_branch =~ ^refs/heads/feature/sealed-secret-[0-9]{14}-[0-9]+-[0-9]+$ ]] || fail 'Expected one feature/sealed-secret branch'
+[[ $pr_branch =~ ^refs/heads/feature/sealed-secret-[0-9a-f]{6}$ ]] || fail 'Expected one feature/sealed-secret branch with a six-character suffix'
 grep 'remote:.*Create pull request: https://review.example.test/app-a' "$TEST_DIR/run.log" >/dev/null || fail 'First remote PR link missing'
 grep 'remote:.*Create pull request: https://review.example.test/app-b' "$TEST_DIR/run.log" >/dev/null || fail 'Second remote PR link missing'
 if grep '^Create pull request' "$TEST_DIR/run.log"; then fail 'Script generated a duplicate link'; fi
