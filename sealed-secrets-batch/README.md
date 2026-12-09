@@ -103,7 +103,18 @@ SECRETS=(
 )
 ```
 
-For application `application`, this writes `Sealer-secret-harbor-pull_ota.yaml` and `Sealer-secret-harbor-pull_prd.yaml`; both contain `metadata.name: application-harbor-pull`. The input `.template` file is selected separately. The filename pattern replaces only the filename portion of the environment output path, preserving its directory.
+For application `application`, this writes `Sealer-secret-harbor-pull_ota.yaml` and `Sealer-secret-harbor-pull_prd.yaml`; both contain `metadata.name: application-harbor-pull`. The input `.template` file is selected separately. The filename pattern replaces only the filename portion of the environment output path, preserving its directory. In this optional filename field, `{target}` comes from the environment output basename without its `.yaml`/`.yml` extension and leading `{secret}_`, rather than the environment label. For example, `{secret}_prd.yaml` supplies `prd` and `{secret}_namespace2_prd.yaml` supplies `namespace2_prd`. A basename without that prefix uses its complete stem. Outside the optional filename field, `{target}` still means the environment label (`ota`, `prd`, etc.).
+
+Two PRD namespaces can therefore use the same Secret definition, including its optional filename pattern:
+
+```bash
+ENVIRONMENTS=(
+  'prd|https://api.prd.example.com:6443|namespace-one|secrets/{secret}_prd.yaml'
+  'prd|https://api.prd.example.com:6443|namespace-two|secrets/{secret}_namespace2_prd.yaml'
+)
+```
+
+With the Harbor definition above, this writes `secrets/Sealer-secret-harbor-pull_prd.yaml` and `secrets/Sealer-secret-harbor-pull_namespace2_prd.yaml`. Both keep the same Secret metadata name and are sealed strictly for their respective namespaces. The environment label still selects strict PRD scope and the PRD web endpoint. Duplicate filenames are rejected separately from duplicate Secret identities; identical names in different namespaces are allowed.
 
 Omit the fifth field to use the complete `ENVIRONMENTS` output pattern as before. Or set it to `{secret}_{target}.yaml` to use the Secret name as the filename base. It supports the same placeholders as the environment path, requires `.yaml` or `.yml`, and cannot contain directories. Different secrets cannot generate the same output path in one repository. Existing configs still work. Changing a filename does not delete the previous file; remove the old file in your PR if you are renaming it.
 

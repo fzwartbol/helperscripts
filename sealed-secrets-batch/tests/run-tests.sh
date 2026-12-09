@@ -387,6 +387,32 @@ for app in a b; do
     [[ $sealed == *"name: app-$app-api-key"* ]] || fail 'Filename changed metadata.name'
   done
 done
+# Two PRD namespaces must retain their distinct environment filename suffixes.
+printf '\nENVIRONMENTS=("prd|https://api.prd.example.test:6443|{application}-prd|secrets/{secret}_prd.yaml" "prd|https://api.prd.example.test:6443|new-prd-namespace|secrets/{secret}_namespace2_prd.yaml")\n' >> "$TEST_DIR/config.conf"
+run || fail 'Two PRD namespaces with a shared Secret filename pattern'
+for app in a b; do
+  for suffix in prd namespace2_prd; do
+    sealed=$(git --git-dir="$TEST_DIR/targets-$app.git" show "main:secrets/Sealer-secret-harbor-pull_$suffix.yaml")
+    expected_ns="app-$app-prd"
+    if [[ $suffix == namespace2_prd ]]; then expected_ns=new-prd-namespace; fi
+    [[ $sealed == *"name: app-$app-api-key"* && $sealed == *"namespace: $expected_ns"* ]] || fail 'Wrong PRD identity'
+    [[ $sealed == *"MOCK_prd-context_$expected_ns"* ]] || fail 'Sealed for the wrong PRD namespace'
+    [[ $sealed != *'cluster-wide:'* && $sealed != *'namespace-wide:'* ]] || fail 'PRD must remain strict'
+  done
+done
+# Both PRD destinations also work without the optional Secret filename field.
+printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE")\n' >> "$TEST_DIR/config.conf"
+run || fail 'Two PRD namespaces without a Secret filename override'
+for app in a b; do
+  for suffix in prd namespace2_prd; do
+    sealed=$(git --git-dir="$TEST_DIR/targets-$app.git" show "main:secrets/app-$app-api-key_$suffix.yaml")
+    expected_ns="app-$app-prd"
+    if [[ $suffix == namespace2_prd ]]; then expected_ns=new-prd-namespace; fi
+    [[ $sealed == *"name: app-$app-api-key"* && $sealed == *"namespace: $expected_ns"* ]] || fail 'Environment filename changed PRD identity'
+  done
+done
+printf 'PASS: repeated PRD entries keep distinct filenames and namespaces with the same Secret name.\n'
+cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
 # It can also use the Secret name, matching the original environment filename.
 printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE|{secret}_{target}.yaml")\n' >> "$TEST_DIR/config.conf"
 run || fail 'Filename derived from Secret name'
@@ -428,12 +454,12 @@ cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
 # Same filename in one repo would overwrite another target; reject it.
 printf '\nENVIRONMENTS=("ota|https://api.ota.example.test:6443|{application}-ota|secrets/{secret}.yaml" "prd|https://api.prd.example.test:6443|{application}-prd|secrets/{secret}.yaml")\n' >> "$TEST_DIR/config.conf"
 expect_failure
-grep 'Duplicate Secret name or output path' "$TEST_DIR/run.log" >/dev/null || fail 'Target path collision not rejected'
+grep 'Duplicate output path:' "$TEST_DIR/run.log" >/dev/null || fail 'Target path collision not rejected'
 cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
 # Different filenames must not conceal a duplicate destination Secret.
 printf '\nENVIRONMENTS=("ota|https://api.ota.example.test:6443|{application}-ota|secrets/{secret}_ota.yaml" "ota|https://api.ota.example.test:6443|{application}-ota|secrets/{secret}-other.yaml")\n' >> "$TEST_DIR/config.conf"
 expect_failure
-grep 'Duplicate Secret name or output path' "$TEST_DIR/run.log" >/dev/null || fail 'Duplicate destination not rejected'
+grep 'Duplicate Secret:' "$TEST_DIR/run.log" >/dev/null || fail 'Duplicate destination not rejected'
 [[ $(git --git-dir="$TEST_DIR/targets-a.git" rev-parse main) == "$head_a" ]] || fail 'App A changed after target failure'
 [[ $(git --git-dir="$TEST_DIR/targets-b.git" rev-parse main) == "$head_b" ]] || fail 'App B changed after target failure'
 cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"

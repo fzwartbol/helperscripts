@@ -6,11 +6,11 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 need() { local tool; for tool in "$@"; do command -v "$tool" >/dev/null 2>&1 || die "Missing command: $tool"; done; }
 b64() { base64 | tr -d '\r\n'; }
 expand() {
-  local value=$1 application=$2 secret=${3:-}
+  local value=$1 application=$2 secret=${3:-} target=${4:-${TARGET:-}}
   value=${value//\{application\}/$application}
   value=${value//\{namespace\}/$NAMESPACE}
   value=${value//\{secret\}/$secret}
-  value=${value//\{target\}/${TARGET:-}}
+  value=${value//\{target\}/$target}
   printf '%s' "$value"
 }
 valid_namespace() { [[ ${#1} -le 63 && $1 =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; }
@@ -212,7 +212,7 @@ check_output() {
 }
 main() {
   local config=$1 dry=${2:-} application entry repo definition mode name template bindings filename extra relative branch root staged requested_branch repo_id environment_definition environment_output identity cluster web_url source_secret raw_secret pr_branch
-  local ota_context='' ota_namespace='' has_destination=false omit_namespace=false
+  local ota_context='' ota_namespace='' has_destination=false omit_namespace=false filename_target
   local seen_names='|' seen_paths='|' seen_apps='|'
   local -a paths=() repo_ids=() clone_options=() resolved_environments=()
   cd -- "$(dirname -- "$config")"
@@ -384,7 +384,12 @@ main() {
         template=$(expand "$template" "$application" "$name")
         relative=$(expand "$environment_output" "$application" "$name")
         if [[ -n $filename ]]; then
-          filename=$(expand "$filename" "$application" "$name")
+          # {secret}_namespace2_prd.yaml supplies namespace2_prd to the filename pattern.
+          filename_target=${environment_output##*/}
+          filename_target=${filename_target%.*}
+          filename_target=${filename_target#\{secret\}_}
+          filename_target=$(expand "$filename_target" "$application" "$name")
+          filename=$(expand "$filename" "$application" "$name" "$filename_target")
           [[ $filename != */* ]] || die 'The optional filename must not contain directories.'
           if [[ $relative == */* ]]; then relative="${relative%/*}/$filename"; else relative=$filename; fi
         fi
@@ -392,7 +397,8 @@ main() {
         check_output "$relative"
         case "$mode" in copy|override) ;; *) die "Use copy or override: $mode" ;; esac
         identity="$TARGET_CONTEXT/$NAMESPACE/$name"
-        [[ $seen_names != *"|$identity|"* && $seen_paths != *"|$relative|"* ]] || die 'Duplicate Secret name or output path.'
+        [[ $seen_names != *"|$identity|"* ]] || die "Duplicate Secret: $NAMESPACE/$name in context $TARGET_CONTEXT."
+        [[ $seen_paths != *"|$relative|"* ]] || die "Duplicate output path: $relative for $application."
         seen_names="$seen_names$identity|"; seen_paths="$seen_paths$relative|"
         printf '[%s/%s] %s/%s -> %s\n' "$TARGET" "$mode" "$NAMESPACE" "$name" "$relative" >&2
         [[ $dry != --dry-run ]] || continue
