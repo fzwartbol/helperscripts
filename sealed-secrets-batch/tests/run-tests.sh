@@ -635,4 +635,30 @@ before=$(wc -l < "$MOCK_LOG")
 bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'PR dry run'
 [[ $(wc -l < "$MOCK_LOG") == "$before" && -z $(ls -A "$TEST_DIR/tmp") ]] || fail 'PR dry run made changes'
 printf 'PASS: Git-provided PR links without duplicates or tokens, review pauses, untouched base branches, missing-input skips and push recovery.\n'
+# Configurable branch pattern and literal commit message; existing defaults are covered above.
+cp "$TEST_DIR/pr.conf" "$TEST_DIR/config.conf"
+cat >> "$TEST_DIR/config.conf" <<'CONFIG'
+BRANCH_NAME='feature/rotate-{id}'
+COMMIT_MESSAGE='Rotate Harbor credentials: $HOME stays literal'
+CONFIG
+run || fail 'Custom branch pattern and commit message'
+custom_branch=$(git --git-dir="$MOCK_PR_REPOS/app-a.git" for-each-ref --format='%(refname)' 'refs/heads/feature/rotate-*')
+[[ $custom_branch =~ ^refs/heads/feature/rotate-[0-9a-f]{6}$ ]] || fail 'Custom branch pattern not expanded'
+for app in a b; do
+  [[ $(git --git-dir="$MOCK_PR_REPOS/app-$app.git" log -1 --format=%B "$custom_branch") == 'Rotate Harbor credentials: $HOME stays literal' ]] || fail 'Configured commit message changed'
+  [[ $(git --git-dir="$MOCK_PR_REPOS/app-$app.git" rev-parse "$custom_branch^") == "$pr_base" ]] || fail 'Custom branch used wrong base'
+done
+printf '\nBRANCH_NAME="feature/SEC-123"\n' >> "$TEST_DIR/config.conf"
+run || fail 'Exact configured branch name'
+for app in a b; do
+  git --git-dir="$MOCK_PR_REPOS/app-$app.git" cat-file -e 'refs/heads/feature/SEC-123:pr/'"app-$app-new.yaml" || fail 'Exact branch not pushed'
+done
+for invalid_branch in 'bad branch' HEAD '-option' '@{-1}'; do
+  printf '\nBRANCH_NAME="%s"\n' "$invalid_branch" >> "$TEST_DIR/config.conf"
+  before=$(wc -l < "$MOCK_LOG")
+  expect_failure
+  grep 'Invalid BRANCH_NAME:' "$TEST_DIR/run.log" >/dev/null || fail 'Invalid branch not diagnosed'
+  [[ $(wc -l < "$MOCK_LOG") == "$before" ]] || fail 'Invalid branch contacted cluster'
+done
+printf 'PASS: configurable branch patterns, exact branch names, literal commit messages and early invalid-name rejection.\n'
 printf 'All offline tests passed; no real cluster/Harbor/Bitbucket was contacted.\n'

@@ -212,7 +212,7 @@ check_output() {
 }
 main() {
   local config=$1 dry=${2:-} application entry repo definition mode name template bindings filename extra relative branch root staged requested_branch repo_id environment_definition environment_output identity cluster web_url source_secret raw_secret pr_branch
-  local ota_context='' ota_namespace='' has_destination=false omit_namespace=false filename_target
+  local ota_context='' ota_namespace='' has_destination=false omit_namespace=false filename_target run_id
   local seen_names='|' seen_paths='|' seen_apps='|'
   local -a paths=() repo_ids=() clone_options=() resolved_environments=()
   cd -- "$(dirname -- "$config")"
@@ -236,7 +236,13 @@ main() {
   need curl git base64 tr
   [[ $CREATE_PR == true || $CREATE_PR == false ]] || die 'CREATE_PR must be true or false.'
   [[ $PAUSE_AFTER_PR == true || $PAUSE_AFTER_PR == false ]] || die 'PAUSE_AFTER_PR must be true or false.'
-  printf -v pr_branch 'feature/sealed-secret-%06x' "$(((RANDOM << 9) | RANDOM))"
+  printf -v run_id '%06x' "$(((RANDOM << 9) | RANDOM))"
+  BRANCH_NAME=${BRANCH_NAME:-'feature/sealed-secret-{id}'}
+  pr_branch=${BRANCH_NAME//\{id\}/$run_id}
+  if [[ $CREATE_PR == true ]]; then
+    [[ $pr_branch != -* && $pr_branch != HEAD ]] && git check-ref-format "refs/heads/$pr_branch" \
+      || die "Invalid BRANCH_NAME: $pr_branch"
+  fi
   # Prompt once in the main shell, before any render pipeline can consume stdin.
   if [[ $dry != --dry-run && -z ${HARBOR_AUTH:-} ]]; then
     for definition in "${SECRETS[@]}"; do
