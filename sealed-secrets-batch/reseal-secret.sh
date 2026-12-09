@@ -384,11 +384,12 @@ main() {
         template=$(expand "$template" "$application" "$name")
         relative=$(expand "$environment_output" "$application" "$name")
         if [[ -n $filename ]]; then
-          # {secret}_namespace2_prd.yaml supplies namespace2_prd to the filename pattern.
+          # Strip {secret}_ or {secret}- so only the environment suffix is appended.
           filename_target=${environment_output##*/}
           filename_target=${filename_target%.*}
-          filename_target=${filename_target#\{secret\}_}
+          filename_target=${filename_target#\{secret\}[-_]}
           filename_target=$(expand "$filename_target" "$application" "$name")
+          filename=${filename//'-_{target}'/'-{target}'}
           filename=$(expand "$filename" "$application" "$name" "$filename_target")
           [[ $filename != */* ]] || die 'The optional filename must not contain directories.'
           if [[ $relative == */* ]]; then relative="${relative%/*}/$filename"; else relative=$filename; fi

@@ -412,6 +412,24 @@ for app in a b; do
   done
 done
 printf 'PASS: repeated PRD entries keep distinct filenames and namespaces with the same Secret name.\n'
+# Hyphenated environment suffixes must not bring the metadata name into the filename.
+printf '\nENVIRONMENTS=("prd|https://api.prd.example.test:6443|{application}-prd|secrets/{secret}-test-sim_prd.yaml" "prd|https://api.prd.example.test:6443|new-prd-namespace|secrets/{secret}-namespace2_prd.yaml")\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE|secret-x-_{target}.yaml")\n' >> "$TEST_DIR/config.conf"
+run || fail 'Hyphenated environment suffix with Secret filename'
+for app in a b; do
+  for suffix in test-sim_prd namespace2_prd; do
+    sealed=$(git --git-dir="$TEST_DIR/targets-$app.git" show "main:secrets/secret-x-$suffix.yaml") || fail 'Environment suffix duplicated the Secret name or separator'
+    expected_ns="app-$app-prd"
+    if [[ $suffix == namespace2_prd ]]; then expected_ns=new-prd-namespace; fi
+    [[ $sealed == *"name: app-$app-api-key"* && $sealed == *"namespace: $expected_ns"* ]] || fail 'Filename composition changed Secret identity'
+  done
+done
+# The normal single-hyphen join resolves to the same filenames.
+printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE|secret-x-{target}.yaml")\n' >> "$TEST_DIR/config.conf"
+bash "$ROOT/reseal-secret.sh" "$TEST_DIR/config.conf" --dry-run > "$TEST_DIR/run.log" 2>&1 || fail 'Single-hyphen filename join'
+for suffix in test-sim_prd namespace2_prd; do
+  grep " -> secrets/secret-x-$suffix.yaml$" "$TEST_DIR/run.log" >/dev/null || fail 'Wrong single-hyphen filename'
+done
+printf 'PASS: hyphenated environment suffixes compose with Secret filenames without duplicate names or separators.\n'
 cp "$TEST_DIR/targets.conf" "$TEST_DIR/config.conf"
 # It can also use the Secret name, matching the original environment filename.
 printf '\nSECRETS=("override|{application}-api-key|templates/sealed-secret.template|api-key=SECRET_VALUE|{secret}_{target}.yaml")\n' >> "$TEST_DIR/config.conf"
