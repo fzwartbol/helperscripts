@@ -58,6 +58,15 @@ fi
 if [[ $1 == -n ]]; then namespace=$2; shift 2; else namespace=''; fi
 operation=$1; shift
 case "$operation" in
+  patch)
+    [[ $# == 8 && $1 == --local && $2 == --type=merge && $3 == -f && $5 == -p && $7 == -o && $8 == yaml ]]
+    [[ $6 == '{"metadata":{"namespace":null},"spec":{"template":{"metadata":{"namespace":null}}}}' ]]
+    [[ $context == ota-context ]]
+    [[ ${MOCK_PATCH_FAIL:-false} == false ]] || exit 1
+    # Model the two metadata fields, retaining encryptedData.namespace and other fields.
+    sed '/^  namespace:/d; /^      namespace:/d' "$4"
+    printf 'omit-namespace %s\n' "$context" >> "$MOCK_LOG"
+    ;;
   annotate)
     [[ "$*" == *'--local --overwrite -f -'* && "$*" == *'sealedsecrets.bitnami.com/namespace-wide-'* ]]
     input=$(cat)

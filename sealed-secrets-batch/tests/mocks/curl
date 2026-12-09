@@ -90,5 +90,6 @@ esac
   printf 'apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: %s\n  namespace: %s\n' "$name" "$namespace"
   if [[ $expected_scope != strict ]]; then printf '  annotations:\n    sealedsecrets.bitnami.com/%s: "true"\n' "$expected_scope"; fi
   printf 'spec:\n  encryptedData:\n    example: MOCK_%s_%s\n' "$context" "$namespace"
+  printf '    namespace: MOCK_ENCRYPTED_NAMESPACE_KEY\n  template:\n    metadata:\n      name: %s\n      namespace: %s\n' "$name" "$namespace"
 } > "$output"
 printf 200
